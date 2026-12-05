@@ -57,32 +57,12 @@ const DB = {
   // (another page holding it while it has to be repaired) doesn't keep the game from starting: after 8 s the title
   // comes up and what reads or saves waits for the connection (wait)
   open() {
-    // opusMC Remastered Edition：存档只在云端（js/cloud-github.js），本地一律用内存后端 ——
-    // 不写 IndexedDB / localStorage，页面刷新后从云端重新拉取。
+    // 云存档版：内存是权威工作集，持久化交给 cloud-github.js 的 IndexedDB WAL。
+    // 这里不直接用 IndexedDB 存世界（避免两套持久化互相打架），但必须保留
+    // LS 探测结果，因为 WAL 与云存档层都依赖浏览器存储可用性。
     this.ok = true;
     this.backend = 'memory';
     return Promise.resolve(true);
-    /* original implementation disabled（本地存档）：保留以便对照
-    return new Promise(res => {
-      let done = false,
-        t = 0;
-      const fin = ok => {
-        if (done) return;
-        done = true;
-        clearTimeout(t);
-        if (ok) {
-          this.ok = true;
-          this.backend = 'idb';
-        } else this.backend = LS.ok ? 'local' : 'memory';
-        res(ok);
-      };
-      t = setTimeout(() => fin(true), 8000);
-      // (a late failure: nothing was written to it meanwhile - every read and save was waiting for it)
-      this.conn().then(() => fin(true), () => {
-        if (!done) fin(false);else if (!this.db && !this.opens) this.backend = LS.ok ? 'local' : 'memory';
-      });
-    });
-    */
   },
   // the browser closes the connection by itself (a phone app sent to the background, storage cleaned up, another
   // tab upgrading): every save after that failed with "The database connection is closing" - 1739 devices on

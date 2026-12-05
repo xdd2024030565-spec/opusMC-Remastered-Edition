@@ -8,7 +8,7 @@
 
 > **联机（实验性）**：多人游戏界面已改成原版风格的服务器列表，能连接真实的 Minecraft 服务器。但它需要一个运行中的「联机桥」在中间中转（浏览器不能直接开 TCP）——部署与穿透步骤见 [bridge/README.md](bridge/README.md)。桥不在默认位置时，在网页地址后加 `?proxy=wss://你的桥地址/ws` 指定（HTTPS 页面必须 `wss://`）。
 
-网页版 Minecraft（OpusMC / YYMC）的个人还原版，游戏本体完整保留，**存档完全托管在 GitHub**：进入自动加载云端存档，游玩中自动保存，**本地不留任何存档**，刷新 / 换设备进度都不丢。
+网页版 Minecraft（OpusMC / MC EDITION，原名 YYMC）的个人还原版，游戏本体完整保留，**存档完全托管在 GitHub**：进入自动加载云端存档，游玩中自动保存，**本地不留任何存档**，刷新 / 换设备进度都不丢。
 
 ## 这是什么
 
@@ -48,13 +48,23 @@
 
 | 行为 | 说明 |
 | --- | --- |
-| 进入游戏 | 自动从本仓库 `saves/main.json` 拉取存档并载入，无需任何操作 |
-| 游玩中 | 任何存档变更（方块、背包、世界）约 1.2 秒后自动写入云端 |
-| 兜底 | 每 5 秒检查一次，切后台 / 关页面时再存一次 |
-| 本地 | 不写 IndexedDB、不写 localStorage 存档，旧存档会自动清除 |
-| 上传/下载按钮 | **没有**——全自动，进度始终以云端为准 |
+| 进入游戏 | 自动从云端拉取存档并载入；**拉不到就不让进**（fail-closed），避免在错误状态上继续玩 |
+| 游玩中 | 存档变更约 3 秒内写入本地 WAL；有实质变化且距上次推送 ≥ 90 秒才推云端 |
+| 立即推送 | 退出世界、切后台、关页面时强制推送一次 |
+| 本地 | IndexedDB WAL 保存「未推送的进度」，崩溃 / 断网 / 刷新后可恢复 |
+| 上传/下载按钮 | **没有**——全自动，进度以云端为准 |
 
-链路：浏览器 → Cloudflare Worker（校验密码、注入 token）→ GitHub Contents API。存档是 deflate 压缩后再转十六进制纯文本的 JSON（避开 GitHub API 对二进制的转码损坏），包含所有世界、区块、玩家背包与位置。云端**只有 `saves/main.json` 一个存档文件**。并发写入用 sha 乐观锁 + 串行队列 + 冲突重试，保证「存档始终是最新的、进度不丢失」。
+**存储链路**：浏览器 → Cloudflare Worker（校验密码）→ **Cloudflare KV**。
+
+- 云端**只有一份存档**（KV 键 `main`），覆盖写，**不产生历史堆积**（旧版走 GitHub Contents API，每次保存新增一个 commit，一天可达数百个）。
+- 存档格式：JSON → deflate → hex 文本，整体作为 KV 值。当前约 8 MB JSON / 1.4 MB 压缩。
+- **版本号 CAS**：每次写入带 `baseVersion`，与云端一致才允许写，成功后 `version + 1`；不一致返回 409，前端重新对齐而不是覆盖。
+- **内容未变不写**：推送前先算内容哈希，与上次成功推送一致就跳过，不浪费 KV 写入额度。
+- KV 免费额度为每天 1000 次写；90 秒最小间隔 + 变化驱动，正常游玩一天约 200 次，余量充足。
+
+**为什么不按区块分键存储**：KV 按「键」计费写入，一次保存若拆成 11 个键（区块 + manifest），免费额度一天只够存 90 次；单键整包同样是「一次保存一次写」，额度利用率高一个数量级。区块级哈希仍保留，用于判定「这次到底有没有变化」。
+
+**本地 WAL**：IndexedDB 库 `opusmc-wal`，记录 `baseVersion` + 未推送的完整快照。启动时若云端版本与 WAL 的 `baseVersion` 一致，就把本地增量重放回内存（无感恢复）；若云端已被别的设备推进，则把本地内容另存到 `localStorage.opusmc_pending_recovery` 供人工找回，**不自动合并、不静默丢弃**。
 
 ## 世界管理
 
@@ -85,16 +95,11 @@
 
 - 站点：帽子云（`opusmc-10h3d8c30u.maozi.io`，导入本仓库 `main` 分支，国内 CDN 加速，推送自动重建）+ GitHub Pages（`xdd2024030565-spec.github.io/opusMC-Remastered-Edition/`，备用）。两者同一份代码、同一云端存档。
 - 帽子云保存密码后不需要重复配置：GitHub 仓库授权后推送即自动部署。
-- 存档代理：Cloudflare Worker `opusmc-save`，脚本 `worker-live.js`（仅管理员本地保存，含 GH token 与密码明文，**不要提交到本仓库**），通过 CF API 部署并绑定路由 `yongjiu.ccwu.cc/opusmc-save/*`。
-- 更新密码 / 轮换 token：重新部署 Worker（改 `worker-live.js` 里的 `SAVE_PASSWORD` / `GITHUB_TOKEN` 常量），前端无需改动。
-- GitHub token 最小权限：Fine-grained token，仅授权本仓库 **Contents: Read and write**；会定期轮换。
-
-## 致谢
-
-- 原作者：土豆味小哲（B 站），基于 Claude Opus 开发。
-- 游戏本体镜像：[OpusMCLLL/OpusMC-OpenSource](https://github.com/OpusMCLLL/OpusMC-OpenSource)、[cswfwm/opusmc-web](https://github.com/cswfwm/opusmc-web)、[X1aoZhe/OpusMC](https://github.com/X1aoZhe/OpusMC)。
-- 本项目为个人学习 / 备份用途，未用于任何商业行为。
+- 存档代理：Cloudflare Worker `opusmc-save`，绑定 KV 命名空间 `opusmc-save`（键空间见 `worker.js` 的 `FILES`），路由 `yongjiu.ccwu.cc/opusmc-save/*`。Worker 源码见 [worker/worker.js](worker/worker.js)，**不含任何明文凭据**（密码与 KV 绑定走 Worker 环境变量 / binding）。
+- 部署：`POST /accounts/{id}/workers/scripts/opusmc-save`（multipart，`metadata` 里声明 `kv_namespace` 绑定 `SAVE_KV`）。
+- 更新密码：在 Worker 设置里改 `SAVE_PASSWORD` 环境变量即可，前端无需改动。
+- 存档已不再经过 GitHub，**GitHub token 不再需要**；`saves/` 目录已从仓库移除（见下）。
 
 ## 隐私提示
 
-本仓库为公开仓库（GitHub Pages 免费版要求），`saves/main.json` 的内容理论上公开可见。存档仅含游戏进度，不含 token 或个人敏感信息。若需私密，可把游戏站点与存档拆成两个仓库（存档仓库设 private，token 只授权私仓）。
+存档保存在 Cloudflare KV 中，**不再进入本公开仓库**，任何人无法通过 GitHub 直接下载。仓库历史上曾有 `saves/` 目录（旧方案遗留），现已移除并加入 `.gitignore`。
