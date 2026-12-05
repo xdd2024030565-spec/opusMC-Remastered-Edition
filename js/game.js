@@ -10,6 +10,10 @@ const IOS_WEBGL = typeof navigator !== 'undefined' && (/iPhone|iPad|iPod/.test(n
 // telemetry 11-07 - the WebGL context lost on Apple devices 0.9% -> 4.5% of sessions with the 11-06 version's freeze,
 // Mac Safari 7%, each one a "画面中断了" and a reload)
 const WEBKIT_GL = IOS_WEBGL || typeof navigator !== 'undefined' && /Macintosh/.test(navigator.userAgent) && /Version\/[\d.]+.*Safari\//.test(navigator.userAgent) && !/Chrome|Chromium|Edg|OPR|Firefox/.test(navigator.userAgent);
+// 自动保存的间隔（毫秒）：到点先把改动过的区块分帧编码，再由 saveWorld 写盘
+const AUTOSAVE_MS = 45000;
+// 剩这么多的时候开始在消息栏里一秒一跳地倒数
+const AUTOSAVE_COUNTDOWN_MS = 10000;
 const ADVANCEMENTS = {
   wood: ['获得木头', 'oak_log'],
   crafting_table: ['这是？工作台！', 'crafting_table'],
@@ -672,7 +676,11 @@ class Game {
         done++;
       }
       await DB.putWorld(m);
-      if (!quiet) this.ui.message('世界已保存', '#AAAAAA');
+      this.countdownSecs = 0;
+      // 自动保存也报一声（原版没有这条，但云端存档必须让人知道什么时候写进去了）；
+      // 顺手把下一次的时间说清楚
+      const next = Math.round(AUTOSAVE_MS / 1000);
+      if (quiet) this.ui.pinMessage(`世界已保存 · 下次自动保存 ${next} 秒后`, 2200, '#AAAAAA');else this.ui.message(`世界已保存 · 下次自动保存 ${next} 秒后`, '#AAAAAA');
     } catch (e) {
       // (the chunks not written go back on the list: they were taken off it before the write, so one failed save
       // used to lose them for good - the next save wrote only what changed after it)
@@ -1157,11 +1165,21 @@ class Game {
     if (this.state !== 'play') return;
     this.updateChunks(this.chunkBudget());
     if (!this.net) this.chunkWatchdog(Math.floor(this.player.pos[0]) >> 4, Math.floor(this.player.pos[2]) >> 4, now);
-    if (this.saveQ) this.autosaveStep();else if (now - this.lastSave > 45000) {
+    if (this.saveQ) this.autosaveStep();else if (now - this.lastSave > AUTOSAVE_MS) {
       this.lastSave = now;
       this.autosaveStart();
-    }
+    } else this.saveCountdown(now);
     // mouse look handled in input; continuous mining handled in tick
+  }
+  // 自动保存快到时，在消息栏底部那一行倒数（原版的聊天栏，不是网页浮层）
+  saveCountdown(now) {
+    if (!this.ui || this.net) return;
+    const left = AUTOSAVE_MS - (now - this.lastSave);
+    if (left > AUTOSAVE_COUNTDOWN_MS || left < 0) return;
+    const secs = Math.max(1, Math.ceil(left / 1000));
+    if (this.countdownSecs === secs) return;
+    this.countdownSecs = secs;
+    this.ui.pinMessage(`自动保存将在 ${secs} 秒后进行`, 2500, '#FFD24A');
   }
   // The 45 s autosave: the modified chunks of the dimension the player is in are encoded a few a frame first - each as
   // collectDimSave would (into the world's saved records and the dimension's list to write, no longer modified) - and

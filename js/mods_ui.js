@@ -945,8 +945,13 @@ const modNames = ids => ids && ids.length ? ids.map(id => Mods.nameOf(id)).join(
     });
   };
   const cc = CreateWorldScreen.prototype.create;
+  // 创建世界同理：离线包里该有的模组都已经在页面上了，不用重载
   CreateWorldScreen.prototype.create = function () {
     const mods = this.mods || [];
+    if (window.__OFFLINE_MODS) {
+      this.game.worldMods = mods.slice();
+      return cc.call(this);
+    }
     if (!Mods.same(mods, Mods.active)) {
       const hc = this.mode === 'hardcore';
       this.game.ui.hideInput();
@@ -969,7 +974,11 @@ const modNames = ids => ids && ids.length ? ids.map(id => Mods.nameOf(id)).join(
   if (typeof DB !== 'undefined' && DB.putWorld) {
     const pw = DB.putWorld.bind(DB);
     DB.putWorld = function (m, ...a) {
-      if (m && m.mods === undefined) m.mods = Mods.active.slice();
+      // 离线包：这个页面把每个模组都加载了，写「Mods.active」会把新建的世界记成「全都有」，
+      // 该用玩家在这个世界界面上勾的那几个（mods_ui 在创建 / 打开时记下的 worldMods）
+      const g = typeof game !== 'undefined' ? game : null;
+      const want = g && g.worldMods;
+      if (m && m.mods === undefined) m.mods = (want && want.length ? want : Mods.active).slice();
       return pw(m, ...a);
     };
   }
@@ -1018,6 +1027,15 @@ const modNames = ids => ids && ids.length ? ids.map(id => Mods.nameOf(id)).join(
       this.ui.open(new ConfirmScreen(this, '这个世界用了模组：' + modNames(missing), '先在「模组」里下载，再打开这个世界', '去模组', yes => yes ? openModsScreen(this, new WorldListScreen(this)) : this.ui.open(new WorldListScreen(this))));
       return;
     }
+    // 离线包：所有模组的数据和代码本来就随页面一起加载了，没有「再载入一次」这回事。
+    // 以前这里照样 reloadWith，于是每开一次世界整页重刷一遍——红色启动画面又走一遍，云端存档还要重新拉一次。
+    if (window.__OFFLINE_MODS) {
+      this.worldMods = want.slice();
+      this.modTips = want.length ? {
+        at: 0
+      } : null;
+      return lw.call(this, id);
+    }
     if (!Mods.same(want, Mods.active)) {
       this.ui.hideInput && this.ui.hideInput();
       this.ui.open(new LoadingModsScreen(this, want));
@@ -1026,7 +1044,7 @@ const modNames = ids => ids && ids.length ? ids.map(id => Mods.nameOf(id)).join(
       });
       return;
     }
-    this.modTips = Mods.active.length ? {
+    this.modTips = (this.worldMods || Mods.active).length ? {
       at: 0
     } : null;
     return lw.call(this, id);
@@ -1039,7 +1057,7 @@ const modNames = ids => ids && ids.length ? ids.map(id => Mods.nameOf(id)).join(
     if (T && this.state === 'play' && !this.net) {
       if (!T.at) T.at = performance.now();else if (performance.now() - T.at > 1500) {
         this.modTips = null;
-        const ms = (Mods.index && Mods.index.mods || []).filter(m => Mods.active.includes(m.id) && m.hint);
+        const ms = (Mods.index && Mods.index.mods || []).filter(m => (this.worldMods || Mods.active).includes(m.id) && m.hint);
         if (ms.length) {
           this.ui.message('这个世界装了模组（「模组」界面里点开卡片能看详细用法）：', '#FFD24A');
           for (const m of ms) this.ui.message('【' + m.name + '】' + m.hint, '#9FDCFF');

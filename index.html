@@ -696,9 +696,21 @@ else{W.addEventListener("load",arm,false);}
   #bootbar i { display: block; height: 100%; width: 0; background: linear-gradient(90deg, #7ed321, #4caf50); transition: width .35s ease; }
   #boottext { margin-top: 10px; font-size: 14px; }
   #bootnote { position: absolute; bottom: 14px; font-size: 12px; opacity: .85; }
+  /* 换模组重载 / 直接进入世界：这一次不是冷启动，不再走红屏，只留进度条 */
+  html.boot-cont #boot { background: #101418; }
+  html.boot-cont #boot b, html.boot-cont #bootnote { display: none; }
+  html.boot-cont #bootbar { width: min(240px, 60vw); height: 6px; border-color: rgba(255, 255, 255, .45); }
+  html.boot-cont #boottext { font-size: 12px; color: rgba(255, 255, 255, .75); }
 </style>
 </head>
 <body>
+<script>
+  // 页面是被「换模组 / 直接进世界」重载的（js/mods.js 在 sessionStorage 留了 mcjs-mods-boot）：早一步打标记，
+  // 免得 #boot 先按红屏画出来。这是纯 CSS 类的切换，脚本出错也不影响后续加载。
+  try {
+    if (sessionStorage.getItem('mcjs-mods-boot')) document.documentElement.className += ' boot-cont';
+  } catch (e) {}
+</script>
 <canvas id="yymc-bg"></canvas>
 <canvas id="gl"></canvas>
 <canvas id="ui"></canvas>
@@ -1075,7 +1087,7 @@ window.__OFFLINE_MODS = ["tconstruct", "farmersdelight", "veinminer", "nightvisi
   (function wait() { if (window.game && window.game.state !== 'boot') document.getElementById('boot').style.display = 'none'; else setTimeout(wait, 100); })();
 </script>
 
-<!--aigc-badge--><div data-aigc="notice" style="position:fixed;left:0;right:0;bottom:8px;z-index:2147483647;pointer-events:none;text-align:center;font:12px/1.5 'PingFang SC','Microsoft YaHei',sans-serif"><span style="display:inline-block;padding:3px 10px;border-radius:10px;background:rgba(255,255,255,.88);color:#555;border:1px solid rgba(0,0,0,.14)">内容由 AI生成，请仔细甄别</span></div>
+<!--aigc-badge-->
 <script>
 /* ==== YYMC 标题背景动画（原创） ==== */
 (function () {
@@ -1380,43 +1392,6 @@ window.__OFFLINE_MODS = ["tconstruct", "farmersdelight", "veinminer", "nightvisi
   }
   hookRenderer();
 })();
-</script>
-
-<script>
-/* 本地版：联机服务地址见 js/netconfig.js（留空即不连外部服务） */
-(function () {
-  'use strict';
-
-  // 启动时的 AI 标识（显式标识，启动时显示，不遮挡游戏）
-  try {
-    var show = function () {
-      if (document.getElementById('aigc-notice')) return;
-      var d = document.createElement('div');
-      d.id = 'aigc-notice';
-      d.style.cssText = 'position:fixed;left:50%;bottom:14px;transform:translateX(-50%);z-index:2147483647;' +
-        'padding:7px 18px;border-radius:999px;background:rgba(8,20,26,.82);color:#cfe9f2;' +
-        'font:13px/1.6 -apple-system,"PingFang SC","Microsoft YaHei",sans-serif;letter-spacing:.04em;' +
-        'border:1px solid rgba(63,224,192,.45);box-shadow:0 4px 18px rgba(0,0,0,.35);' +
-        'pointer-events:none;opacity:0;transition:opacity .6s';
-      d.innerHTML = '<span style="color:#3fe0c0;margin-right:6px">◆</span>内容由 AI 整合下载，请仔细辨别';
-      document.body.appendChild(d);
-      requestAnimationFrame(function () { d.style.opacity = '1'; });
-      setTimeout(function () { d.style.opacity = '0'; setTimeout(function () { d.remove(); }, 700); }, 9000);
-    };
-    if (document.readyState === 'loading') document.addEventListener('DOMContentLoaded', show); else show();
-  } catch (e) {}
-
-  // 隐藏原版底部的常驻 AI 标识（保留启动时的那一个显式标识）
-  try {
-    var hideOld = function () {
-      var els = document.querySelectorAll('[data-aigc], .aigc-badge');
-      for (var i = 0; i < els.length; i++) els[i].style.display = 'none';
-    };
-    if (document.readyState === 'loading') document.addEventListener('DOMContentLoaded', hideOld); else hideOld();
-    setTimeout(hideOld, 1500);
-  } catch (e) {}
-})();
-
 </script>
 
 </body>

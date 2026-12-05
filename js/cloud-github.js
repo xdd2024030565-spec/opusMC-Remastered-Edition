@@ -33,10 +33,19 @@
   let dirty = false;
   let payloadCache = null, payloadDirty = true;
   let lastPushAt = 0, lastPushedHash = '';
-  let walTimer = null, periodicTimer = null, pushing = false;
+  let localNoticed = false;
+  let walTimer = null, pushTimer = null, periodicTimer = null, pushing = false;
 
   const log = (...a) => console.log('[cloud-save]', ...a);
   const warn = (...a) => console.warn('[cloud-save]', ...a);
+  // 把一行话送进游戏里的消息栏（原版聊天栏底部那一行）。不在游戏里的时候不打扰，交给控制台。
+  function notifyGamePin(text, ms, color) {
+    try {
+      const g = typeof window !== 'undefined' ? window.game : null;
+      if (!g || !g.ui || g.state !== 'play') return;
+      if (typeof g.ui.pinMessage === 'function') g.ui.pinMessage(text, ms || 2000, color || '#AAAAAA');
+    } catch (e) {}
+  }
 
   // ---------------- 编解码 ----------------
   const enc = s => new TextEncoder().encode(s);
@@ -238,6 +247,9 @@
     payloadDirty = true;
     if (walTimer) clearTimeout(walTimer);
     walTimer = setTimeout(() => { walTimer = null; writeWal(); }, WAL_DEBOUNCE);
+    // 改动驱动：落本地之后再推一次云端，推完消息栏里会有一行（pushNow 自己会挡掉没变化的内容）
+    if (pushTimer) clearTimeout(pushTimer);
+    pushTimer = setTimeout(() => { pushTimer = null; pushNow(false); }, WAL_DEBOUNCE + 500);
   }
 
   // ---------------- 本地 WAL（IndexedDB）----------------
@@ -312,7 +324,15 @@
     if (!password || !loaded || pushing) return;
     if (!dirty) return;
     const now = Date.now();
-    if (!force && now - lastPushAt < SAVE_INTERVAL) return;
+    // 距上次推送还不到最小间隔：这次不上云（进度已在本地 WAL 里，不会丢），
+    // 但要让玩家看见「确实存下来了」，否则挖了半天没任何反应像是没保存
+    if (!force && now - lastPushAt < SAVE_INTERVAL) {
+      if (!localNoticed) {
+        localNoticed = true;
+        notifyGamePin('进度已保存到本地 · 云端稍后同步', 2000, '#AAAAAA');
+      }
+      return;
+    }
 
     const payload = getPayload();
     const h = hashStr(payload);
@@ -330,9 +350,11 @@
       lastPushAt = Date.now();
       lastPushedHash = h;
       dirty = false;
+      localNoticed = false;
       lastError = null;
       await walPut({ baseVersion: cloudVersion, dirty: false, savedAt: Date.now(), payload });
       log('已保存到云端 v' + cloudVersion, (content.length / 1048576).toFixed(2) + ' MB');
+      notifyGamePin('已同步到云端 · v' + cloudVersion, 2200, '#7ED321');
     } catch (e) {
       if (e.message === 'VERSION_CONFLICT') {
         // 另一处已写入新版本：不覆盖，重新对齐后重试一次

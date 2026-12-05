@@ -356,6 +356,16 @@ class WorldListScreen extends MenuScreen {
   shown() {
     return (this.worlds || []).filter(w => !this.filter || w.name.toLowerCase().includes(this.filter.toLowerCase()));
   }
+  // 从「编辑世界」回来时重新读一遍：存档里的记录可能已经被改写（改名、改模式），列表不能还拿旧的
+  async refresh() {
+    try {
+      this.worlds = await DB.listWorlds();
+    } catch (e) {
+      console.error(e);
+    }
+    this.sel = -1;
+    this.layout();
+  }
   layout() {
     const u = this.game.ui,
       cx = u.w / 2,
@@ -511,7 +521,7 @@ class WorldListScreen extends MenuScreen {
     ui.listBackground(top, bottom);
     ui.nine('text_field_hl', this.search.x, this.search.y, this.search.w, this.search.h, 1);
     if (!ui.input.value && document.activeElement !== ui.input) Font.draw(c, '搜索世界', this.search.x + 4, this.search.y + 6, '#707070');
-    if (DB.backend === 'memory') Font.center(c, '云端存档已启用 · 进度自动保存至 GitHub', cx, bottom + 2, '#55FF7F');
+    if (DB.backend === 'memory') Font.center(c, '云端存档已启用 · 进度自动保存至云端', cx, bottom + 2, '#55FF7F');
     if (!this.worlds) {
       Font.center(c, '加载世界列表中', cx, top + 20, '#FFFFFF');
       return;
@@ -784,7 +794,10 @@ class EditWorldScreen extends MenuScreen {
   }
   back() {
     this.game.ui.hideInput();
-    this.game.ui.open(this.parent);
+    // 先让列表按存档里的最新记录重画，再切回去（改名、改模式改完立刻能看到）
+    const p = this.parent;
+    if (p && p.refresh) p.refresh();
+    this.game.ui.open(p);
   }
   drawExtra(ui) {
     Font.draw(ui.ctx, '世界名称', this.field.x, 40, '#A0A0A0');
