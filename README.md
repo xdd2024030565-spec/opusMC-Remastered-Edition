@@ -1,10 +1,11 @@
 # opusMC Remastered Edition
 
-> ## 🎮 立即游玩（国内推荐，秒开）：https://opusmc-10h3d8c30u.maozi.io/
+> ## 🎮 立即游玩（推荐，最快）：https://opusmc.yongjiu.ccwu.cc/
 >
-> 备用线路（GitHub Pages）：https://xdd2024030565-spec.github.io/opusMC-Remastered-Edition/
+> 备用线路 1（帽子云 CDN）：https://opusmc-10h3d8c30u.maozi.io/
+> 备用线路 2（GitHub Pages）：https://xdd2024030565-spec.github.io/opusMC-Remastered-Edition/
 >
-> 两个地址是同一份代码、同一个云端存档，随便用哪个，进度互通。手机 / 电脑浏览器打开即可。首次进入输入存档密码（见下方），之后自动加载云端存档、自动保存。本仓库是个人学习 / 备份用途的游戏还原版。
+> 三个地址是同一份代码、同一个云端存档，随便用哪个，进度互通。手机 / 电脑浏览器打开即可。首次进入输入存档密码（见下方），之后自动加载云端存档、自动保存。本仓库是个人学习 / 备份用途的游戏还原版。
 
 > **联机（实验性）**：多人游戏界面已改成原版风格的服务器列表，能连接真实的 Minecraft 服务器。但它需要一个运行中的「联机桥」在中间中转（浏览器不能直接开 TCP）——部署与穿透步骤见 [bridge/README.md](bridge/README.md)。桥不在默认位置时，在网页地址后加 `?proxy=wss://你的桥地址/ws` 指定（HTTPS 页面必须 `wss://`）。
 
@@ -80,8 +81,9 @@
 
 ## 打开游戏
 
-- 国内（推荐，帽子云 CDN）：<https://opusmc-10h3d8c30u.maozi.io/>
-- 备用（GitHub Pages）：<https://xdd2024030565-spec.github.io/opusMC-Remastered-Edition/>
+- 推荐（Cloudflare Pages，brotli 压缩 + HTTP/2，国内实测 8~25 秒进游戏）：<https://opusmc.yongjiu.ccwu.cc/>
+- 备用 1（帽子云 CDN，未压缩，约 60 秒）：<https://opusmc-10h3d8c30u.maozi.io/>
+- 备用 2（GitHub Pages）：<https://xdd2024030565-spec.github.io/opusMC-Remastered-Edition/>
 - 本地：在本目录起一个静态服务器，例如 `python3 -m http.server 8080`，浏览器访问 `http://localhost:8080/`。
 
 > 目录结构：`index.html`（小首页）+ `js/`（97 个游戏脚本，含 `cloud-github.js` 云存档层）+ `mods/`（8 个模组）。首页用真实的 `<script src>` 逐个加载，方便浏览器缓存与压缩传输。
@@ -94,8 +96,16 @@
 
 ## 管理员：部署与维护
 
-- 站点：帽子云（`opusmc-10h3d8c30u.maozi.io`，导入本仓库 `main` 分支，国内 CDN 加速，推送自动重建）+ GitHub Pages（`xdd2024030565-spec.github.io/opusMC-Remastered-Edition/`，备用）。两者同一份代码、同一云端存档。
-- 帽子云保存密码后不需要重复配置：GitHub 仓库授权后推送即自动部署。
+- 站点（三份，同一份代码 + 同一云端存档）：
+  - **Cloudflare Pages**：`opusmc` 项目，自定义域 `opusmc.yongjiu.ccwu.cc`（CNAME 到 `opusmc-9b2.pages.dev`，已代理）。**不会跟随 git 推送自动部署**，需要手动上传（见下）。
+  - 帽子云：`opusmc-10h3d8c30u.maozi.io`，导入本仓库 `main` 分支，推送后约 45 秒自动重建。
+  - GitHub Pages：`xdd2024030565-spec.github.io/opusMC-Remastered-Edition/`。
+- **CF Pages 手动部署**（三份站点里唯一需要手动的一步）：Cloudflare Pages 的直传接口要分三步，不能一次把文件塞进部署请求：
+  1. `GET /accounts/{id}/pages/projects/opusmc/upload-token` 拿 `jwt`；
+  2. 用该 `jwt` 调 `POST /pages/assets/check-missing`（body `{"hashes":[...]}`）和 `POST /pages/assets/upload`（body 是 `[{key,value,metadata:{contentType},base64:true}]`，每批 ≤ 40 MB）；
+  3. 最后用 **API token** 调 `POST /accounts/{id}/pages/projects/opusmc/deployments`，multipart 只带 `manifest` 字段（`{"/路径": hash}`）。
+  - 踩坑：漏掉第 2 步会返回 500、站点空白 —— 文件必须先进 Pages 资源库，再引用。
+- 帽子云不动：GitHub 仓库授权后推送即自动部署。
 - 存档代理：Cloudflare Worker `opusmc-save`，绑定 KV 命名空间 `opusmc-save`（键空间见 `worker.js` 的 `FILES`），路由 `yongjiu.ccwu.cc/opusmc-save/*`。Worker 源码见 [worker/worker.js](worker/worker.js)，**不含任何明文凭据**（密码与 KV 绑定走 Worker 环境变量 / binding）。
 - 部署：`POST /accounts/{id}/workers/scripts/opusmc-save`（multipart，`metadata` 里声明 `kv_namespace` 绑定 `SAVE_KV`）。
 - 更新密码：在 Worker 设置里改 `SAVE_PASSWORD` 环境变量即可，前端无需改动。
@@ -105,6 +115,7 @@
 
 | 日期 | 内容 |
 | --- | --- |
+| 2026-12-06 | 新增 Cloudflare Pages 站点 `opusmc.yongjiu.ccwu.cc`（brotli + HTTP/2，实测加载 8~25 秒，对比帽子云约 60 秒）；三个站点共用同一云端存档 |
 | 2026-12-05 | 云存档改为 Cloudflare KV 单键覆盖 + 版本号 CAS + 本地 WAL 兜底；`saves/` 移出仓库 |
 | 2026-12-05 | 打开世界不再整页重载（离线包下直接进世界，红色启动页不再重走一遍）；移除页面上的 AI 生成标识；修复世界改名后列表不刷新；保存提示改为游戏内消息栏（倒计时 / 下次保存时间 / 改动驱动同步） |
 
