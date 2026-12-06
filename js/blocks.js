@@ -5,7 +5,12 @@
 // Block & item registry, recipes, smelting
 // ---------------------------------------------------------------------------
 function T(name) {
-  const l = ASSETS.tiles[name];
+  let l = ASSETS.tiles[name];
+  // 蜡制铜系物品没有单独图标：游戏里蜡制铜外观与未蜡制完全相同，回落到去掉 waxed_ 的版本。
+  // 服务器（1.20.4+）会同步 i_waxed_copper_door / i_waxed_oxidized_copper_door 等，资源包里没有。
+  if (l === undefined && typeof name === 'string' && name.startsWith('i_waxed_')) {
+    l = ASSETS.tiles['i_' + name.slice(8)];
+  }
   if (l === undefined) {
     console.warn('missing tile', name);
     return ASSETS.tiles.white;

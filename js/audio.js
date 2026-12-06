@@ -518,6 +518,20 @@ const Sound = {
 // Sounds decode on first use into a size-capped cache (least recently used goes first): decoding all 1316
 // files up front held ~230 MB of PCM.
 const SOUND_CACHE_BYTES = 32 << 20;
+// 静态托管（如 Cloudflare Pages）没有音频文件时，SPA fallback 会把 /sounds/sfx/*.ogg 返回成 index.html
+// （HTTP 200 text/html）。直接喂给 decodeAudioData 会抛 EncodingError。这里先校验响应类型，非音频直接当作
+// 缺失返回 null，让调用方回落到合成音效（见 ev() 里的 play(buf)：buf 为 null 时什么都不放）。
+function getAudio(url) {
+  // 本地版只带事件表、没有音频文件（SOUNDS.files === null）：不要发这 100+ 个注定 404 的请求。
+  // 字幕仍然正常（ev() 的 onPlay 回调不受影响），只是没有音效——与本地版一贯的行为一致。
+  if (window.SOUNDS && SOUNDS.files === null) return Promise.resolve(null);
+  return fetch(url).then(r => {
+    if (!r.ok) return null;
+    const ct = (r.headers.get('content-type') || '').toLowerCase();
+    if (ct && !/audio|octet-stream|application\/ogg|application\/x-m4a/.test(ct)) return null;
+    return r.arrayBuffer();
+  });
+}
 Object.assign(Sound, {
   buffers: new Map(),
   pending: new Map(),
@@ -578,7 +592,7 @@ Object.assign(Sound, {
         arr = new Uint8Array(bin.length);
       for (let i = 0; i < bin.length; i++) arr[i] = bin.charCodeAt(i);
       data = Promise.resolve(arr.buffer);
-    } else data = fetch('sounds/sfx/' + name + this.ext).then(r => r.ok ? r.arrayBuffer() : null);
+    } else data = getAudio('sounds/sfx/' + name + this.ext);
     const dec = ab => ab && new Promise(res => this.ctx.decodeAudioData(ab, res, () => res(null)));
     let came = false;
     const p = data.then(ab => {
@@ -590,7 +604,7 @@ Object.assign(Sound, {
       if (buf || !came || SOUNDS.files || this.switched) return buf;
       this.switched = true;
       this.ext = this.ext === '.m4a' ? '.ogg' : '.m4a';
-      return fetch('sounds/sfx/' + name + this.ext).then(r => r.ok ? r.arrayBuffer() : null).then(dec).catch(() => null);
+      return getAudio('sounds/sfx/' + name + this.ext).then(dec).catch(() => null);
     }).then(buf => {
       this.pending.delete(name);
       if (buf) this.remember(name, buf);
