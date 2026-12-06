@@ -344,6 +344,10 @@ class Session {
       case 'map_chunk':
         this.onMapChunk(data);
         break;
+      case 'map_chunk_bulk':
+        // 1.8.x 用批量区块包（一个包里拼多个区块），1.9+ 才改成单块 map_chunk。
+        this.onMapChunkBulk(data);
+        break;
       case 'update_health':
         this.send({ t: 'health', hp: data.health, food: 20, sat: 5 });
         break;
@@ -406,6 +410,63 @@ class Session {
   onMapChunk(d) {
     const buf = this.encodeChunk(d);
     if (buf) this.sendBinary(buf);
+  }
+
+  // 1.8.x 的 map_chunk_bulk：meta=[{x,z,bitMap}...]，data 是所有区块裸 buffer
+  // 顺序拼接。每段固定 16×16×16 个 u16 stateId(8192B) + 光照(4096/6144B)，
+  // 未包含的段（bitMap 位为 0）不占字节，末尾每块再跟 256B biome。
+  // 用 prismarine-chunk 1.8 的 load(buf, bitMap, skyLightSent, true) 切分并解码。
+  onMapChunkBulk(d) {
+    if (!Array.isArray(d.meta) || !Buffer.isBuffer(d.data)) return;
+    const SECTION = d.skyLightSent ? 12288 : 10240; // 段大小：带天空光 3/2 字节/方块 = 6144；不带 = 5120
+    let off = 0;
+    for (const m of d.meta) {
+      let cnt = 0, bm = m.bitMap || 0;
+      for (let i = 0; i < 16; i++) if (bm & (1 << i)) cnt++;
+      const len = SECTION * cnt + 256; // +256B biome
+      const buf = d.data.slice(off, off + len);
+      off += len;
+      if (buf.length < len) break;
+      try {
+        const C = require('prismarine-chunk')('1.8.8');
+        const ch = new C();
+        ch.load(buf, bm, d.skyLightSent !== false, true);
+        // 1.8 section.data 是裸 Buffer（u16 stateId），没有 container.get()。
+        const sections = [];
+        for (let s = 0; s < ch.sections.length; s++) {
+          const sec = ch.sections[s];
+          if (!sec || !sec.data) continue;
+          const db = sec.data;
+          const ids = new Uint16Array(4096);
+          for (let i = 0; i < 4096; i++) ids[i] = db.readUInt16LE(i * 2);
+          sections.push({ minY: s * 16, ids });
+        }
+        const out = this.encode1x8Sections(m.x, m.z, sections);
+        if (out) this.sendBinary(out);
+      } catch (e) {
+        LOG('bulk chunk decode failed:', m.x, m.z, e.message);
+      }
+    }
+  }
+
+  // 1.8.x 的 stateId = blockId<<4 | metadata，直接就是 states 数组下标（见 states.js）。
+  encode1x8Sections(cx, cz, sections) {
+    const out = { cx, cz, sections: new Array(24).fill(null) };
+    for (const sec of sections) {
+      // 1.8 世界 minY=0 / 16 段 → 平移到客户端 gen2 的段 4..19
+      const target = Math.round((sec.minY + 64) / 16);
+      if (target < 0 || target >= 24) continue;
+      const ids = sec.ids;
+      const pal = [], idxOf = new Map(), idx = new Uint16Array(4096);
+      for (let i = 0; i < 4096; i++) {
+        const sid = ids[i];
+        let k = idxOf.get(sid);
+        if (k === undefined) { k = pal.length; pal.push(sid); idxOf.set(sid, k); }
+        idx[i] = k;
+      }
+      out.sections[target] = { pal, idx };
+    }
+    return packChunkFrame(out);
   }
 
   // OpusMC 客户端 onBinary 要的格式：
