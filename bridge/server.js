@@ -525,24 +525,32 @@ class Session {
 // 工具
 // ---------------------------------------------------------------------------
 
-// 把 chat message（可能是字符串、JSON、或 {text,extra}）变成纯文本
+// 把 chat message（字符串 / {text,extra} / NBT 包裹结构）变成纯文本。
+// 1.19.3+ 的 system_chat 内容是 minecraft-protocol 解出的 NBT 树：
+//   {type:'compound', value:{extra:{type:'list',value:{type:'compound',value:[...]}}}}
+// 每个节点形如 {type:'string'|'compound'|'list', value:...}，需要递归剥壳。
 function chatText(m) {
   if (m == null) return '';
   if (typeof m === 'string') return m;
-  if (typeof m.text === 'string') {
-    let s = m.text;
-    for (const e of m.extra || []) s += chatText(e);
-    return s;
-  }
-  if (Array.isArray(m)) return m.map(chatText).join('');
   if (typeof m === 'number' || typeof m === 'boolean') return String(m);
-  if (typeof m.translate === 'string') {
-    let s = m.translate;
-    for (const e of m.with || []) s += chatText(e);
-    return s;
+  if (Array.isArray(m)) return m.map(chatText).join('');
+  // NBT 节点：按 type 递归取 value
+  if (m.type === 'string' || m.type === 'json') return chatText(m.value);
+  if (m.type === 'compound' || m.type === 'list') return chatText(m.value);
+  if (m.type === 'byte' || m.type === 'int' || m.type === 'float' || m.type === 'long') return String(m.value);
+  // JSON 文本组件：text + translate/with + extra（extra/with 可能是单个对象，包成数组）
+  let s = '';
+  if (m.text !== undefined) s += chatText(m.text);
+  if (m.translate !== undefined) {
+    if (!s) s = String(m.translate);
+    const withArr = Array.isArray(m.with) ? m.with : m.with ? [m.with] : [];
+    for (const e of withArr) s += chatText(e);
   }
-  // 1.21.4+ 的 system_chat 把内容塞在 content 里；未知对象不再退化成 [object Object]
-  if (m.content !== undefined && m.content !== m) return chatText(m.content);
+  const extraArr = Array.isArray(m.extra) ? m.extra : m.extra ? [m.extra] : [];
+  for (const e of extraArr) s += chatText(e);
+  if (s) return s;
+  if (m.value !== undefined) return chatText(m.value);
+  if (m.content !== undefined) return chatText(m.content);
   return '';
 }
 
