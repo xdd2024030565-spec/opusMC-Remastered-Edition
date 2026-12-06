@@ -162,7 +162,9 @@ class Session {
     // MOTD 里的版本名经常骗人（"Velocity 1.7.2-26.3" 其实是 1.21.11；"Requires MC 1.8 / 1.21" 也可能只收新版本）。
     // 唯一可靠的是 ping 回包里的协议号。
     const proto = info && info.version && info.version.protocol;
-    const usable = DEFAULT_VERSION || versionByProtocol(proto) || pickVersion(info && info.version && info.version.name);
+    // 协议号高于库上限（如 26.3=777）时精确反查会落空，向下取最接近的受支持版本
+    // （26.1=775），让 ViaVersion 类服务器自然把老客户端向上翻译。
+    const usable = DEFAULT_VERSION || versionByProtocol(proto) || versionFloor(proto) || pickVersion(info && info.version && info.version.name);
     LOG('target proto:', proto, 'name:', info && info.version && info.version.name, '-> using', usable);
     this.version = usable;
     this.states = statesFor(usable);
@@ -285,11 +287,21 @@ class Session {
         this.onPlayerInfo(data);
         break;
       case 'named_entity_spawn':
-        this.send({
-          t: 'spawn', id: data.entityId, type: 'player',
-          x: (data.x || 0) / 32, y: (data.y || 0) / 32, z: (data.z || 0) / 32,
-          uuid: data.playerUUID, name: data.playerUUID
-        });
+      case 'spawn_entity':
+        // 1.21.4 起 named_entity_spawn 改名为 spawn_entity：坐标字段由 x/y/z
+        // （定点数 /32）改为 double；name 从 player_info 里按 uuid 补。
+        {
+          const isOld = n === 'named_entity_spawn';
+          const uuid = isOld ? data.playerUUID : data.uuid;
+          const name = (uuid && this.playerNames && this.playerNames.get(uuid)) || uuid || String(data.entityId);
+          this.send({
+            t: 'spawn', id: data.entityId, type: 'player',
+            x: isOld ? (data.x || 0) / 32 : (data.x || 0),
+            y: isOld ? (data.y || 0) / 32 : (data.y || 0),
+            z: isOld ? (data.z || 0) / 32 : (data.z || 0),
+            uuid, name
+          });
+        }
         break;
       case 'entity_move_look':
       case 'rel_entity_move':
@@ -340,6 +352,9 @@ class Session {
   }
 
   onPlayerInfo(d) {
+    // 缓存 uuid->名字，供 1.21.4+ 的 spawn_entity 包补玩家名
+    if (!this.playerNames) this.playerNames = new Map();
+    for (const p of (d.data || [])) if (p && p.uuid && p.name) this.playerNames.set(p.uuid, p.name);
     const add = d.added ? d.data.filter(x => x.uuid !== this.uuid) : [];
     if (!add.length) return;
     for (const p of add) {
@@ -371,32 +386,61 @@ class Session {
   //   每段：u16 len + len×u16 调色板 + (len>1 ? 4096×(u8|u16) 索引) + u8 flags(+光照)
   //   末尾 256B biome
   encodeChunk(d) {
-    // 实测（子代理 92c3292a）：minecraft-protocol@1.68.0 的 map_chunk 里
-    // chunkData 是裸 Buffer（24 section×179B=4296B），不是 {sections} 对象。
-    // 必须用 prismarine-chunk 把它解析成 24 个 section，再逐段取出 4096 个 stateId。
-    const SECTIONS = 24; // gen2: minY=-64 .. 320
+    // 实测：minecraft-protocol@1.68 的 map_chunk.chunkData 是裸 Buffer，必须用
+    // prismarine-chunk 解析。难点：同一协议版本，服务器实际发的区块高度可能不同——
+    //   跨版本服（ViaVersion 类，如 mc.gamster.org）：16 段 / minY=0 / 256 高；
+    //   原生 1.18+ 服：24 段 / minY=-64 / 384 高。
+    // 而且 1.18+ 的 prismarine-chunk 默认 worldHeight=384，直接 new C().load(buf)
+    // 对 256 高的区块会抛 "Attempted to read beyond the bounds"，旧代码静默吞掉
+    // 导致客户端永远收不到地形。
+    // 修法：多策略试解码（384/256/plain × 带不带 bitMap），取第一个不抛错的；
+    // 再按服务器 minY 把段映射到客户端固定的 gen2(384, minY=-64) 的 24 段里，
+    // 这样客户端 net.js 完全不用改。
     let cx, cz;
     if (d.chunkX !== undefined) { cx = d.chunkX; cz = d.chunkZ; }
     else if (d.x !== undefined) { cx = d.x; cz = d.z; }
     else return null;
     if (!Buffer.isBuffer(d.chunkData)) return null;
-    let ch;
+    const buf = d.chunkData, bitMap = d.bitMap;
+    let ch = null;
     try {
       const C = require('prismarine-chunk')(this.version || '1.21.4');
-      ch = new C();
-      ch.load(d.chunkData); // Buffer -> 24 sections + biomes
+      const attempts = [
+        { opts: { minY: -64, worldHeight: 384 }, bm: true },
+        { opts: { minY: 0, worldHeight: 256 }, bm: true },
+        { opts: null, bm: true },
+        { opts: { minY: -64, worldHeight: 384 }, bm: false },
+        { opts: { minY: 0, worldHeight: 256 }, bm: false },
+        { opts: null, bm: false }
+      ];
+      for (const a of attempts) {
+        try {
+          const c = a.opts ? new C(a.opts) : new C();
+          if (a.bm && bitMap !== undefined && bitMap !== null) c.load(buf, bitMap);
+          else c.load(buf);
+          ch = c;
+          break;
+        } catch (e) { /* 试下一种解码策略 */ }
+      }
     } catch (e) { return null; }
+    if (!ch) { LOG('chunk decode failed:', this.version, buf.length, 'bytes'); return null; }
 
-    const out = { cx, cz, sections: [] };
-    for (let s = 0; s < SECTIONS; s++) {
+    // 客户端固定 gen2：minY=-64、24 段。把服务器段平移到对应位置。
+    // 服务器 minY=0（256 高）→ 段 0..15 放到客户端段 4..19；minY=-64 → 原样 0..23。
+    const serverMinY = ch.minY || 0;
+    const offset = Math.round((serverMinY + 64) / 16);
+    const out = { cx, cz, sections: new Array(24).fill(null) };
+    for (let s = 0; s < ch.sections.length; s++) {
+      const target = s + offset;
+      if (target < 0 || target >= 24) continue;
       const container = ch.sections[s] && ch.sections[s].data;
-      if (!container) { out.sections.push(null); continue; }
+      if (!container) continue;
       const ids = new Uint16Array(4096);
       try {
         // container.get(i) 已统一处理 single/indirect/direct 三种容器；
         // i 是 block index = (y&15)<<8 | (z&15)<<4 | (x&15)，与客户端索引序一致。
         for (let i = 0; i < 4096; i++) ids[i] = container.get(i);
-      } catch (e) { out.sections.push(null); continue; }
+      } catch (e) { continue; }
       // 调色板压缩（stateId 就是 states 数组下标，客户端 map[raw] 会翻译成方块）
       const pal = [], idxOf = new Map(), idx = new Uint16Array(4096);
       for (let i = 0; i < 4096; i++) {
@@ -405,7 +449,7 @@ class Session {
         if (k === undefined) { k = pal.length; pal.push(sid); idxOf.set(sid, k); }
         idx[i] = k;
       }
-      out.sections.push({ pal, idx });
+      out.sections[target] = { pal, idx };
     }
     return packChunkFrame(out);
   }
@@ -491,7 +535,14 @@ function chatText(m) {
     return s;
   }
   if (Array.isArray(m)) return m.map(chatText).join('');
-  if (typeof m.toString === 'function') return String(m);
+  if (typeof m === 'number' || typeof m === 'boolean') return String(m);
+  if (typeof m.translate === 'string') {
+    let s = m.translate;
+    for (const e of m.with || []) s += chatText(e);
+    return s;
+  }
+  // 1.21.4+ 的 system_chat 把内容塞在 content 里；未知对象不再退化成 [object Object]
+  if (m.content !== undefined && m.content !== m) return chatText(m.content);
   return '';
 }
 
@@ -517,6 +568,15 @@ function versionByProtocol(proto) {
     }
   }
   return protoMap.get(proto) || null;
+}
+
+// 协议号向下取整：取 <= proto 的最大受支持协议号对应的版本。
+// 16w 类跨版本服（ViaVersion）会把老协议向上翻译，所以连不上 26.3 时用 26.1 通常可行。
+function versionFloor(proto) {
+  if (!proto || !protoMap) return null;
+  let best = -1;
+  for (const p of protoMap.keys()) if (p <= proto && p > best) best = p;
+  return best > 0 ? protoMap.get(best) : null;
 }
 
 function pickVersion(s) {
