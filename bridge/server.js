@@ -288,17 +288,32 @@ class Session {
         break;
       case 'named_entity_spawn':
       case 'spawn_entity':
-        // 1.21.4 起 named_entity_spawn 改名为 spawn_entity：坐标字段由 x/y/z
-        // （定点数 /32）改为 double；name 从 player_info 里按 uuid 补。
+        // named_entity_spawn（≤1.20.4）= 仅玩家；spawn_entity（1.20.2+）= 通用包，
+        // 怪物/物品/玩家共用，唯一字段是 objectUUID、还有 type（实体类型 id）。
+        // 必须只把玩家发成 type:'player'，否则满屏实体都被当玩家、名字回退成 entityId 数字串。
         {
           const isOld = n === 'named_entity_spawn';
-          const uuid = isOld ? data.playerUUID : data.uuid;
-          const name = (uuid && this.playerNames && this.playerNames.get(uuid)) || uuid || String(data.entityId);
+          const uuid = isOld ? data.playerUUID : (data.objectUUID || data.uuid);
+          // named_entity_spawn 本身就是玩家专用包（isOld ⇒ 一定是玩家）；
+          // spawn_entity 是通用包，靠 player_info 名字或实体类型 id 判定是不是 player。
+          const named = uuid && this.playerNames && this.playerNames.get(uuid);
+          let isPlayer = isOld || !!named;
+          if (!isOld && !isPlayer) {
+            try {
+              const pid = mcDataOf(this.version).entitiesByName.player.id;
+              isPlayer = data.type === pid;
+            } catch (e) {}
+          }
+          if (!isPlayer) break; // 非玩家实体：客户端会用别的包/元数据渲染，别当玩家发
+          const name = named || uuid || String(data.entityId);
+          // 只有 1.8.x 的 named_entity_spawn 坐标是 i32 定点数（/32）；1.9.4 起就是 f64。
+          const fixed = isOld && /^1\.8(\.|$)/.test(this.version);
+          const k = fixed ? 1 / 32 : 1;
           this.send({
             t: 'spawn', id: data.entityId, type: 'player',
-            x: isOld ? (data.x || 0) / 32 : (data.x || 0),
-            y: isOld ? (data.y || 0) / 32 : (data.y || 0),
-            z: isOld ? (data.z || 0) / 32 : (data.z || 0),
+            x: (data.x || 0) * k,
+            y: (data.y || 0) * k,
+            z: (data.z || 0) * k,
             uuid, name
           });
         }
@@ -352,15 +367,27 @@ class Session {
   }
 
   onPlayerInfo(d) {
-    // 缓存 uuid->名字，供 1.21.4+ 的 spawn_entity 包补玩家名
+    // 缓存 uuid->名字，供 1.21.4+ 的 spawn_entity 包补玩家名。
+    // 1.20.1+ 名字在 p.player.name；Velocity 等代理对部分玩家发空名字，
+    // 但皮肤纹理属性 base64 的 profileName 里带真名，作为兜底解出来。
     if (!this.playerNames) this.playerNames = new Map();
-    for (const p of (d.data || [])) if (p && p.uuid && p.name) this.playerNames.set(p.uuid, p.name);
+    for (const p of (d.data || [])) {
+      if (!p || !p.uuid) continue;
+      const name = (p.player && p.player.name) || p.name ||
+        profileNameFromProps(p.player && p.player.properties) ||
+        (typeof p.displayName === 'string' ? p.displayName : null);
+      if (name) this.playerNames.set(p.uuid, name);
+    }
+
     const add = d.added ? d.data.filter(x => x.uuid !== this.uuid) : [];
     if (!add.length) return;
     for (const p of add) {
+      const name = (p.player && p.player.name) || p.name ||
+        profileNameFromProps(p.player && p.player.properties) ||
+        (typeof p.displayName === 'string' ? p.displayName : p.uuid);
       this.send({
         t: 'spawn', id: 0, type: 'player', x: 0, y: 0, z: 0,
-        uuid: p.uuid, name: p.name || p.uuid
+        uuid: p.uuid, name
       });
     }
   }
@@ -552,6 +579,20 @@ function chatText(m) {
   if (m.value !== undefined) return chatText(m.value);
   if (m.content !== undefined) return chatText(m.content);
   return '';
+}
+
+// 从 player_info 的皮肤纹理属性里解出真实 profileName。
+// Velocity 等代理对部分玩家发空 player.name，但 textures 的 base64 JSON 里带 profileName。
+function profileNameFromProps(props) {
+  for (const p of (props || [])) {
+    if (p && p.name === 'textures' && p.value) {
+      try {
+        const j = JSON.parse(Buffer.from(p.value, 'base64').toString('utf8'));
+        if (j && j.profileName) return String(j.profileName);
+      } catch (e) {}
+    }
+  }
+  return null;
 }
 
 function dimOf(name) {
