@@ -145,6 +145,7 @@ class Session {
 
   fail(msg) {
     if (this.closed) return;
+    this.clearLoginWatchdog();
     this.send({ t: 'error', msg });
     LOG('session fail:', msg);
     this.close();
@@ -153,6 +154,7 @@ class Session {
   close() {
     if (this.closed) return;
     this.closed = true;
+    this.clearLoginWatchdog();
     try { this.client && this.client.end('bridge closed'); } catch (e) {}
     try { this.ws.close(); } catch (e) {}
     live = Math.max(0, live - 1);
@@ -236,7 +238,34 @@ class Session {
     client.on('packet', (data, meta) => {
       try { this.onPacket(data, meta); } catch (e) { /* 单个包出错不影响别的 */ }
     });
-    client.on('state', s => LOG('  state:', s));
+    client.on('state', s => {
+      LOG('  state:', s);
+      // 进了 play 就说明登录弹窗（如果有）已经过掉，撤掉登录看门狗。
+      if (s === 'play') this.clearLoginWatchdog();
+    });
+    // 登录看门狗：服务器一直不回 play（比如停在登录弹窗等输入、或者被 AuthMe
+    // 之类挡住）时，客户端那边只会看到进度条不动。超时后主动告诉它原因并断开。
+    this.startLoginWatchdog(host, port);
+  }
+
+  // 服务器登录阶段的看门狗（默认 25 秒）。进入 play 或任何一条 error 都会撤掉。
+  startLoginWatchdog(host, port) {
+    this.clearLoginWatchdog();
+    const ms = Number(cfg('LOGIN_TIMEOUT_MS', 25000)) || 25000;
+    this.loginTimer = setTimeout(() => {
+      this.loginTimer = null;
+      if (this.closed || this.ready) return;
+      this.fail('连接 ' + host + ':' + port + ' 超时：服务器没有在 ' + Math.round(ms / 1000) +
+        ' 秒内让你进入游戏。常见原因是这个服需要登录/注册（请填「服务器登录密码」），' +
+        '或者服务器拒绝了这个离线账号。');
+    }, ms);
+  }
+
+  clearLoginWatchdog() {
+    if (this.loginTimer) {
+      clearTimeout(this.loginTimer);
+      this.loginTimer = null;
+    }
   }
 
   // ---- 进世界：把客户端的 enterWorld 需要的东西一次发过去 -------------------
@@ -465,7 +494,7 @@ class Session {
       return;
     }
     if (!this.password) {
-      this.send({ t: 'error', msg: '这个服务器需要登录密码。请在服务器地址后加密码，例如 服务器地址|你的密码，或让管理员配置 MC_PASSWORD。' });
+      this.send({ t: 'error', msg: '这个服务器需要登录密码。请到「编辑服务器」里填写「服务器登录密码」后重连（也可以在地址框里用 地址|密码 的形式直连）。' });
       LOG('show_dialog: no password configured');
       return;
     }

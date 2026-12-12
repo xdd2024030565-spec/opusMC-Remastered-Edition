@@ -1,0 +1,19 @@
+# Cloudflare Pages 响应头
+#
+# 部署配置（联机中转地址 js/mp-config.js）改动后必须立刻生效，不能被浏览器
+# 或 CDN 缓存住：旧地址（例如已经失效的 quick tunnel）被继续用上 4 小时，
+# 表现就是「联机进度条一直不动，最后失败」。
+#
+# 注意：这里刻意只写这几条精确规则，不写 /js/* 通配，避免多条规则同时命中
+# 同一个头时产生「谁覆盖谁」的歧义（Pages 的合并顺序不好把握）。其余静态
+# 资源沿用默认缓存策略即可。
+
+/js/mp-config.js
+  Cache-Control: no-cache, no-store, must-revalidate
+  Access-Control-Allow-Origin: *
+
+/index.html
+  Cache-Control: no-cache, must-revalidate
+
+/
+  Cache-Control: no-cache, must-revalidate

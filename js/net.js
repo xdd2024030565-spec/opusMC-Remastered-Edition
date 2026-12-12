@@ -325,7 +325,13 @@ class NetClient {
     this.closed = true;
     const g = this.g;
     g.leaveServer();
-    g.ui.open(new ConfirmScreen(g, reason === '游戏正在更新中…请稍后' ? '游戏正在更新中' : '连接已断开', reason === '游戏正在更新中…请稍后' ? '请稍后再试' : reason, '返回标题画面', () => g.ui.open(new TitleScreen(g))));
+    // 服务器登录失败 / 需要密码这类原因，标题要写清楚是「服务器需要登录」，
+    // 而不是笼统的「连接已断开」——玩家才知道下一步该干什么。
+    const auth = /密码|登录|注册|password|login/i.test(reason);
+    const updating = reason === '游戏正在更新中…请稍后';
+    const title = updating ? '游戏正在更新中' : auth ? '服务器需要登录' : '连接已断开';
+    const body = updating ? '请稍后再试' : reason;
+    g.ui.open(new ConfirmScreen(g, title, body, '返回标题画面', () => g.ui.open(new TitleScreen(g))));
   }
 
   // ---- JSON messages ----
@@ -726,6 +732,11 @@ class NetClient {
         break;
       case 'error':
         console.warn('proxy:', m.msg);
+        // 中转发来的错误以前只写控制台，玩家那边就是「进度条一直不动然后失败」。
+        // 现在直接把原因摆到脸上并退出联机，否则会一直停在加载画面。
+        // 注意：桥在 fail() 里会紧接着关掉 WebSocket，onclose 也会调 fail()，
+        // 这里先置 closed 让后到的 onclose 不再重复弹窗（见 fail 开头）。
+        this.fail(String(m.msg || '联机中转返回了错误'));
         break;
     }
   }

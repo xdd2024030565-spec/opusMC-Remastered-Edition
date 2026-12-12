@@ -117,6 +117,8 @@
 
 | 日期 | 内容 |
 | --- | --- |
+| 2026-12-13 | 修复「从服务器列表点进去连不上、进度条一直不动最后失败」：这条路径原先**不传服务器登录密码**，桥遇到登录/注册弹窗时无密码可填，只能停在弹窗上（桥日志 `show_dialog: 注册` → `no password configured`）。现在「编辑服务器」里新增**服务器登录密码**输入框，密码随条目保存并在加入时带给桥。同时桥端新增 **25 秒登录看门狗**（`LOGIN_TIMEOUT_MS` 可调），超时主动回报原因而不是静默卡住；客户端把中转发来的 `error` 从「只写控制台」改为**弹窗显示具体原因**（需要登录 / 连接超时 / 中转不可达） |
+| 2026-12-13 | `js/mp-config.js` 改为不缓存（新增 `_headers`，`no-cache, no-store`），并在 `index.html` 引用上加版本号：此前该文件被缓存 4 小时，换隧道后手机仍在用已失效的旧地址，表现同样是「进度条不动」 |
 | 2026-12-13 | 联机桥改用 **Cloudflare 命名隧道**（`mc.yongjiu.ccwu.cc`），地址固定不会随重启变化；此前用 quick tunnel 的 `trycloudflare.com` 临时域名，重启即变且会被 429 限流。隧道 ingress 指向本机 `127.0.0.1:8799`，DNS 为 CNAME 到 `<tunnel-id>.cfargotunnel.com` |
 | 2026-12-13 | 联机桥默认地址改到**国内出口**：`wss://opusmc.wisp.uno`（罗马尼亚）连不上被按 IP 地域封锁的服务器（如 4U4N，configuration 阶段直接断 TCP、连 kick 都不发），改用国内云主机 + Cloudflare Tunnel 暴露。实测同一账号经新桥连 4U4N 收到 330 个区块帧，与本机直连一致 |
 | 2026-12-12 | 联机桥支持带登录弹窗的服务器：configuration 阶段自动填密码并点登录（LoginPool / AuthMe，密码走 `MC_PASSWORD`/`MC_PASSWORDS`/hello 字段，不入库）；自动应对「单击左键加入」大厅门禁（代发一次挥手才加载区块）；补 1.20.5+ 传送确认 `teleport_confirm`。实测 `4u4n.qiunaruto.top` 可进世界、地形正常显示 |

@@ -441,7 +441,9 @@ class ServerListScreen extends MenuScreen {
     e.lastPlayed = Date.now();
     Multiplayer.cloudSave(this.entries);
     g.ui.open(new LoadingScreen(g, '正在连接 ' + Multiplayer.addr(e) + '…'));
-    g.joinServer(Multiplayer.ws(e), n);
+    // 条目上存了服务器登录密码就带上（见 EditServerScreen）；没有就照旧不传，
+    // 桥遇到需要登录的服会回一条明确的错误提示，而不是静默卡住。
+    g.joinServer(Multiplayer.ws(e), n, e.password || '');
   }
   drawExtra(ui) {
     const c = ui.ctx,
@@ -710,6 +712,10 @@ class EditServerScreen extends MenuScreen {
     this.ip = entry ? entry.ip || '' : '';
     this.port = entry ? String(entry.port || 25565) : '25565';
     this.proxyAddr = entry ? entry.proxy || '' : '';
+    // 服务器登录密码（AuthMe / LoginPool 一类插件）。之前只有「直接连接」框里能写
+    // 「地址|密码」，从服务器列表点进去的路径根本不传密码，于是桥收到登录弹窗时
+    // 无密码可填 → 停在弹窗 → 客户端只看到进度条不动。这里把密码存进条目。
+    this.password = entry ? entry.password || '' : '';
     this.field = 'ip';
   }
   layout() {
@@ -740,18 +746,24 @@ class EditServerScreen extends MenuScreen {
         y: 160,
         w,
         h: 20
+      },
+      password: {
+        x: cx - w / 2,
+        y: 196,
+        w,
+        h: 20
       }
     };
     this.widgets = [{
       x: cx - w / 2,
-      y: 196,
+      y: 232,
       w: this.entry ? (w - 8) / 2 : w,
       h: 20,
       label: '完成',
       onClick: () => this.done()
     }, {
       x: cx + 4,
-      y: 196,
+      y: 232,
       w: (w - 8) / 2,
       h: 20,
       label: '取消',
@@ -759,7 +771,7 @@ class EditServerScreen extends MenuScreen {
     }];
     if (this.entry) this.widgets.push({
       x: cx - w / 2,
-      y: 222,
+      y: 258,
       w: w,
       h: 20,
       label: '删除',
@@ -779,8 +791,7 @@ class EditServerScreen extends MenuScreen {
       },
       onEsc: () => this.onEsc(),
       max: k === 'name' ? 32 : k === 'port' ? 5 : k === 'proxy' ? 200 : 128
-    });
-  }
+    });  }
   mouseDown(ui, mx, my, b) {
     for (const k in this.boxes) {
       const r = this.boxes[k];
@@ -814,6 +825,9 @@ class EditServerScreen extends MenuScreen {
     };
     const px = String(this.proxyAddr || '').trim();
     if (px) rec.proxy = px;
+    // 服务器登录密码：只有填了才存，空值不写字段（也不清掉旧密码）。
+    const pw = String(this.password || '');
+    if (pw) rec.password = pw;
     if (this.entry) {
       const i = list.indexOf(list.find(x => x.ip === this.entry.ip && (x.port || 25565) === (this.entry.port || 25565)));
       if (i >= 0) list[i] = {
@@ -858,7 +872,8 @@ class EditServerScreen extends MenuScreen {
     draw('ip', '服务器地址（IP 或域名）');
     draw('port', '端口');
     draw('proxy', '中转地址（留空用默认：' + Multiplayer.defaultProxy() + '）');
-    Font.center(c, '网页版由中转连服务器（浏览器不能直接开 TCP）', ui.w / 2, 250, '#808080');
+    draw('password', '服务器登录密码（需要登录插件的服才填）');
+    Font.center(c, '网页版由中转连服务器（浏览器不能直接开 TCP）', ui.w / 2, 286, '#808080');
   }
 }
 
