@@ -73,8 +73,23 @@ const allowAnyHost = ALLOW_HOSTS.length === 0 || ALLOW_HOSTS.some(h => h === '*'
 const hostAllowed = h => allowAnyHost || ALLOW_HOSTS.includes(String(h).toLowerCase());
 // 默认连哪个 MC 版本：不填就问服务器（ping），以服务器为准
 const DEFAULT_VERSION = cfg('MC_VERSION', '');
+// 部分服务器（如登录簿 / AuthMe 类）在 configuration 阶段弹「输入密码」对话框，
+// 客户端必须回一个带密码的 custom_click_action 才能真正进服。
+// MC_PASSWORD 是全局默认密码；MC_PASSWORDS 可按主机单独配："host1:pass1,host2:pass2"。
+// 前端也可以在 hello 消息里带 password 字段，按本次连接传入。
+const MC_PASSWORD = cfg('MC_PASSWORD', '');
+const MC_PASSWORDS = {};
+for (const pair of String(cfg('MC_PASSWORDS', '')).split(',')) {
+  const i = pair.indexOf(':');
+  if (i > 0) MC_PASSWORDS[pair.slice(0, i).trim().toLowerCase()] = pair.slice(i + 1).trim();
+}
 const MAX_CLIENTS = +(cfg('MAX_CLIENTS', 32));
 const LOG = cfg('QUIET', '') ? () => {} : (...a) => console.log(new Date().toISOString().slice(11, 19), ...a);
+const VERBOSE_PKTS = cfg('VERBOSE_PKTS', '') ? true : false;
+// 有些服务器（如 4U4N）在登录成功后要求「单击左键以加入」作为大厅门禁：
+// 客户端必须先发一次 arm_animation（左键挥手）服务器才会开始发区块。
+// 自动检测标题/副标题里的点击提示并代发一次挥手；默认开，可被 AUTO_JOIN_CLICK=0 关闭。
+const AUTO_JOIN_CLICK = cfg('AUTO_JOIN_CLICK', '') !== '0'; // 默认开（普通服挥手无害）
 
 let live = 0;
 
@@ -102,6 +117,11 @@ class Session {
     this.rd = Math.max(2, Math.min(32, hello.rd | 0 || 6));
     this.closed = false;
     this.client = null;
+    this.host = '';
+    // 登录弹窗用的密码：hello 里传的优先，其次按主机配的 MC_PASSWORDS，最后全局 MC_PASSWORD
+    this.password = String(hello.password || '');
+    this.authHandled = false;
+    this.autoClicked = false;
     this.version = '';
     this.states = null;
     this.stateIndex = new Map(); // "minecraft:stone" -> stateId（用于反向）
@@ -143,6 +163,8 @@ class Session {
     if (!hostAllowed(host)) {
       return this.fail('这个中转不允许连接 ' + host + '（管理员可设 ALLOW_HOSTS）');
     }
+    this.host = String(host).toLowerCase();
+    if (!this.password) this.password = MC_PASSWORDS[this.host] || MC_PASSWORD;
     LOG('connect', host + ':' + port, 'as', this.name);
     // 先 ping 一次拿版本与 MOTD（也给网页的服务器列表用），再按那个版本登录
     let info = null;
@@ -259,9 +281,30 @@ class Session {
   onPacket(data, meta) {
     const n = meta.name;
     const c = this.client;
+    if (VERBOSE_PKTS) LOG('  PKT <-', n);
+    // 大厅门禁：标题/副标题提示「单击左键 / 点击加入」时，代发一次左键挥手。
+    // 服务器要的就是 arm_animation；发一次即开始加载区块。
+    if (AUTO_JOIN_CLICK && !this.autoClicked && this.ready &&
+        (n === 'set_title_text' || n === 'set_title_subtitle' || n === 'title' || n === 'action_bar')) {
+      const txt = chatText(data && (data.text !== undefined ? data.text : data));
+      if (/单击左键|点击.*加入|左键.*加入|click.*join|left.?click/i.test(txt)) {
+        this.autoClicked = true;
+        LOG('auto-join click:', txt.slice(0, 40));
+        // 实测（4U4N）进 play 约 3 秒后挥手才触发区块加载；太早会被服务器忽略/踢。
+        const swing = () => { try { this.client.write('arm_animation', { hand: 0 }); } catch (e) {} };
+        setTimeout(swing, 2800);
+        setTimeout(swing, 3600); // 补一次，确保服务器收到
+      }
+    }
     switch (n) {
       case 'position':
         this.playerPos = [data.x, data.y, data.z];
+        // 1.20.5+：服务器在客户端确认传送前不会发任何区块（level_chunks_load_start 会挂起）。
+        // 必须回 teleport_confirm 带同一个 teleportId，否则永远看不到地形。
+        if (data.teleportId !== undefined) {
+          try { c.write('teleport_confirm', { teleportId: data.teleportId }); }
+          catch (e) { LOG('teleport_confirm failed:', e.message); }
+        }
         // 服务器要求传送（刚进世界 / 重生）
         this.send({ t: 'pos', x: data.x, y: data.y, z: data.z, yaw: data.yaw || 0, pitch: data.pitch || 0, rel: data.flags ? {} : {}, id: 1 });
         break;
@@ -285,6 +328,11 @@ class Session {
         break;
       case 'player_info':
         this.onPlayerInfo(data);
+        break;
+      case 'show_dialog':
+        // 登录簿 / AuthMe 类服务器在 configuration 阶段弹「输入密码」对话框，
+        // 必须回一个带密码的 custom_click_action 才会继续。没有密码就如实告知用户。
+        this.onShowDialog(data);
         break;
       case 'named_entity_spawn':
       case 'spawn_entity':
@@ -393,6 +441,82 @@ class Session {
         t: 'spawn', id: 0, type: 'player', x: 0, y: 0, z: 0,
         uuid: p.uuid, name
       });
+    }
+  }
+
+  // 登录弹窗（1.21.6+ 的 show_dialog，登录簿 / AuthMe / LoginPool 一类插件）：
+  // 服务器在 configuration 阶段下发一个带输入框的对话框，客户端必须回 custom_click_action
+  // 携带填好的表单（NBT compound），否则永远停在这个弹窗进不了世界。
+  // 表单结构因插件而异，所以按 dialog.inputs 实际给的 key/type 动态生成：
+  //   文本类（password / code / …）填密码；布尔类（terms_of_service…）填 true 表示同意条款。
+  onShowDialog(d) {
+    if (this.authHandled) return; // 只处理一次，避免反复弹窗死循环
+    const dialog = plainNbt(d && (d.dialog !== undefined ? d.dialog : d));
+    if (!dialog || typeof dialog !== 'object') return;
+    const inputs = Array.isArray(dialog.inputs) ? dialog.inputs : dialog.inputs ? [dialog.inputs] : [];
+    const actions = Array.isArray(dialog.actions) ? dialog.actions : dialog.actions ? [dialog.actions] : [];
+    const title = nbtText(dialog.title);
+    LOG('show_dialog:', title || '(login dialog)', 'inputs=', inputs.map(i => i && i.key).join(','), 'actions=', actions.map(a => a && a.action && a.action.id).join(','));
+
+    // 不是密码弹窗（比如纯公告）就不自动填，直接跳过，避免误点。
+    const hasPassword = inputs.some(i => /pass|密码|code|token/i.test((i.key || '') + (nbtText(i.label) || '')));
+    if (!hasPassword) {
+      LOG('show_dialog: no password field, skip auto-fill');
+      return;
+    }
+    if (!this.password) {
+      this.send({ t: 'error', msg: '这个服务器需要登录密码。请在服务器地址后加密码，例如 服务器地址|你的密码，或让管理员配置 MC_PASSWORD。' });
+      LOG('show_dialog: no password configured');
+      return;
+    }
+
+    // 按 input 的 key/type 生成 NBT compound，值就是密码 / true
+    const fields = {};
+    for (const inp of inputs) {
+      const key = inp && inp.key;
+      if (!key) continue;
+      const type = String(inp.type || '');
+      if (/boolean/i.test(type)) fields[key] = { type: 'byte', value: 1 };
+      else if (/int|number|float|long|double/i.test(type)) fields[key] = { type: 'int', value: 0 };
+      else fields[key] = { type: 'string', value: this.password }; // text / password / 其它一律填密码
+    }
+    const nbt = { type: 'compound', value: fields };
+
+    // 选登录按钮：优先 login/auth（已有账号），其次 register（新号才走这里），最后任意非 cancel。
+    // 不能一上来就点 register：老号点注册会被服务器拒绝，反过来新号点登录也会失败，所以按优先级排。
+    let actionId = null;
+    const pickAction = (re) => {
+      for (const a of actions) {
+        const id = a && a.action && a.action.id;
+        if (!id || /cancel|取消/i.test(id)) continue;
+        if (re.test(id)) return id;
+      }
+      return null;
+    };
+    actionId = pickAction(/login|auth_login|signin|登录/i) ||
+      pickAction(/register|auth_register|signup|注册/i) ||
+      pickAction(/login|register|auth|提交|确认|loginpool/i);
+    if (!actionId) {
+      for (const a of actions) {
+        const id = a && a.action && a.action.id;
+        if (id && !/cancel|取消/i.test(id)) { actionId = id; break; }
+      }
+    }
+    if (!actionId) actionId = 'loginpool:auth_login'; // 兜底：4U4N 等 LoginPool 插件的 id
+
+    this.authHandled = true;
+    try {
+      this.client.write('custom_click_action', { id: actionId, nbt });
+      LOG('show_dialog: clicked', actionId, 'with', Object.keys(fields).join(','));
+    } catch (e) {
+      // 有些版本 nbt 字段叫 payload / 不接受，退回只发 id + password 顶层的写法
+      try {
+        this.client.write('custom_click_action', { id: actionId, password: this.password });
+        LOG('show_dialog: clicked', actionId, '(fallback payload)');
+      } catch (e2) {
+        LOG('show_dialog: click failed:', e.message, '/', e2.message);
+        this.authHandled = false;
+      }
     }
   }
 
@@ -639,6 +763,38 @@ function chatText(m) {
   if (s) return s;
   if (m.value !== undefined) return chatText(m.value);
   if (m.content !== undefined) return chatText(m.content);
+  return '';
+}
+
+// 把 minecraft-protocol 解出的 NBT 树转成普通 JS 值，便于读 show_dialog 的 inputs/actions。
+// NBT 节点形如 {type:'compound'|'list'|'string'|'byte'|'int'…, value:...}。
+function plainNbt(n) {
+  if (n == null || typeof n !== 'object' || Buffer.isBuffer(n)) return n;
+  if (Array.isArray(n)) return n.map(plainNbt);
+  if (n.type === 'compound') {
+    const o = {};
+    for (const [k, v] of Object.entries(n.value || {})) o[k] = plainNbt(v);
+    return o;
+  }
+  if (n.type === 'list') return plainNbt(((n.value || {}).value) || []);
+  if (n.type === 'string' || n.type === 'json') return plainNbt(n.value);
+  if (n.type === 'byteArray' || n.type === 'intArray' || n.type === 'longArray') return n.value;
+  if (n.type !== undefined && n.value !== undefined) return plainNbt(n.value); // byte/int/float/long…
+  // 无 type 的普通对象（list 里的元素就是这种：字段值是 NBT 节点）：逐字段递归
+  const o = {};
+  for (const [k, v] of Object.entries(n)) o[k] = plainNbt(v);
+  return o;
+}
+// 取文本组件里的纯文字（NBT 包裹的 chat component：{extra:[{text}], text}）。
+function nbtText(n) {
+  const p = plainNbt(n);
+  if (typeof p === 'string') return p;
+  if (p && typeof p === 'object') {
+    let s = p.text ? String(p.text) : '';
+    const extra = Array.isArray(p.extra) ? p.extra : p.extra ? [p.extra] : [];
+    for (const e of extra) s += typeof e === 'string' ? e : (e && e.text ? String(e.text) : '');
+    return s;
+  }
   return '';
 }
 

@@ -239,6 +239,7 @@ class NetClient {
     this.url = url;
     this.name = name;
     this.opts = opts;
+    this.password = String(opts.password || ''); // 仅本次连接的登录弹窗密码，不落盘、不进 URL
     this.room = null;
     this.stateMap = null;
     this.bookStates = new Set();
@@ -274,6 +275,7 @@ class NetClient {
       room: opts.room,
       key: opts.key,
       token: opts.room && typeof Account !== 'undefined' && Account.token || undefined,
+      password: this.password || undefined,
       rd: netRd(game)
     }));
     ws.onmessage = e => {
@@ -2311,12 +2313,12 @@ Game.prototype.netBreak = function (pos) {
   w.setBlock(x, y, z, WLOG[id] ? WATER : 0, 0, 0);
   this.flushMesh();
 };
-Game.prototype.joinServer = function (url, name) {
+Game.prototype.joinServer = function (url, name, password) {
   if (this.world) {
     this.unloadAll();
     this.world = null;
   }
-  this.net = new NetClient(this, url, name);
+  this.net = new NetClient(this, url, name, { password: password || '' });
   this.ui.open(new LoadingScreen(this, '正在连接…'));
 };
 Game.prototype.leaveServer = function () {

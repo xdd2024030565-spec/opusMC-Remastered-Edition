@@ -925,10 +925,23 @@ class DirectConnectScreen extends MenuScreen {
   }
   // The box takes any of: "host", "host:port", "wss://bridge/ws" (a bridge directly), or
   // "host:port@wss://bridge/ws" (a server through a named bridge).
+  // Append "|password" for servers with a login dialog (e.g. "4u4n.qiunaruto.top|mypass");
+  // the password is passed only to this connection, never saved to the server list.
   // The offline account name is the current one on the parent ServerListScreen.
   join() {
     const g = this.game;
-    const raw = String(this.addr || '').trim();
+    let raw = String(this.addr || '').trim();
+    if (!raw) {
+      this.focus('addr');
+      return;
+    }
+    // "地址|密码"：密码只用于本次连接的登录弹窗，不写进地址历史/服务器列表/cloudSave。
+    let password = '';
+    const bar = raw.indexOf('|');
+    if (bar >= 0) {
+      password = raw.slice(bar + 1).trim();
+      raw = raw.slice(0, bar).trim();
+    }
     if (!raw) {
       this.focus('addr');
       return;
@@ -941,7 +954,7 @@ class DirectConnectScreen extends MenuScreen {
     let entry = null;
     const m = /^(\S+?)(?::(\d{1,5}))?\s*@\s*(\S+)$/.exec(raw);
     if (/^wss?:\/\//.test(raw)) {
-      g.joinServer(raw, n);
+      g.joinServer(raw, n, password);
       return;
     }
     if (m) entry = {
@@ -969,7 +982,7 @@ class DirectConnectScreen extends MenuScreen {
     }
     this.parent && this.parent.load && this.parent.load();
     this.parent && this.parent.entries && (this.parent.selected = this.parent.entries.findIndex(x => x.ip === entry.ip && (x.port || 25565) === entry.port));
-    g.joinServer(Multiplayer.ws(entry), n);
+    g.joinServer(Multiplayer.ws(entry), n, password);
   }
   onEsc() {
     this.game.ui.hideInput();
@@ -986,6 +999,7 @@ class DirectConnectScreen extends MenuScreen {
     draw('addr', '服务器地址（域名或 IP，可带端口）');
     Font.center(c, '例：mc.hypixel.net　　或　play.example.com:25566', ui.w / 2, 94, '#808080');
     Font.center(c, '也可以填中转的 ws 地址：wss://你的中转/ws', ui.w / 2, 106, '#808080');
+    Font.center(c, '需要登录的服：地址|密码（例：4u4n.qiunaruto.top|密码）', ui.w / 2, 118, '#808080');
   }
 }
 

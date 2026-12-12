@@ -49,8 +49,12 @@ node server.js              # 监听 8780 端口
 | `HOST` | `0.0.0.0` | 监听地址。本机自测可用 `127.0.0.1`，公网穿透保持 `0.0.0.0` |
 | `ALLOW_HOSTS` | 空（不限） | 允许连的目标服务器地址，逗号分隔，如 `mc.example.com,play.example.com`。**放到公网务必填**，否则任何人都能借你的桥访问任意主机（SSRF） |
 | `MC_VERSION` | 空（自动） | 强制用某个 MC 版本登录（如 `1.21.4`）；留空则由桥 ping 服务器的协议号自动判断 |
+| `MC_PASSWORD` | 空 | 需要登录弹窗（LoginPool / AuthMe 等）的服务器的默认密码。密码不写进仓库，只通过环境变量 / `.env` 配 |
+| `MC_PASSWORDS` | 空 | 按主机分别配密码：`"host1:pass1,host2:pass2"`；网页也可以在服务器地址框写 `地址\|密码` 传一次（只随本次连接的 hello 走，不落盘） |
+| `AUTO_JOIN_CLICK` | 开 | 大厅门禁（如「单击左键以加入」）自动代发挥手点击。设 `0` 关闭 |
 | `MAX_CLIENTS` | `32` | 最大同时在线网页客户端数 |
 | `QUIET` | 空 | 设为任意值关闭日志输出 |
+| `VERBOSE_PKTS` | 空 | 设为任意值打印服务器发来的每个包名，排查连不上的问题时用 |
 
 例：
 
@@ -134,7 +138,7 @@ https://你的网页/?proxy=wss://xxxx.cpolar.cn/ws
 ## 安全提示
 
 - **SSRF**：桥会代替网页去连任意 `host:port`。放公网时务必设 `ALLOW_HOSTS` 白名单，把可连的 MC 服务器列进去；留空等于允许任何人借你的桥扫内网。
-- **凭据不入库**：桥使用 MC 的 `offline` 离线登录，**不需要也不接受** MC 账号密码；请勿把任何账号凭据、token 写进 `bridge/` 下的文件或提交到仓库。`node_modules/`、`.env`、`*.log` 已被 `.gitignore` 忽略。
+- **凭据不入库**：桥使用 MC 的 `offline` 离线登录，连普通服**不需要** MC 账号密码；少数带登录弹窗的服（LoginPool / AuthMe）要密码时，通过 `MC_PASSWORD` / `MC_PASSWORDS` 环境变量或 `.env` 提供，**绝不写进仓库代码**。`node_modules/`、`.env`、`*.log` 已被 `.gitignore` 忽略。
 - 桥没有用户鉴权，谁拿到 WebSocket 地址都能用；只把地址发给信任的人，不要公开贴到网上。
 - 免费隧道的公网地址是公开的，建议配合 `ALLOW_HOSTS` 使用，并留意 `MAX_CLIENTS` 防止被刷。
 
