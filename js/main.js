@@ -222,6 +222,14 @@ function bindInput(g) {
     if (e.target === ui.input) return;
     Sound.init();
     syncButtons(e);
+    // login servers (4U4N and the like) hold a player at a full-screen title saying 「单击左键以加入」and send no chunk
+    // until it swings its arm: that mouse cannot go to a world that is not shown yet, so it is sent as a swing
+    // (before the screen below: a multiplayer wait always has its LoadingScreen, so this never got reached)
+    if (ui.screen && g.state === 'loading' && g.net && e.button === 0) {
+      g.net.send({
+        t: 'swing'
+      });
+    }
     if (ui.screen) {
       ui.mouseDown(e);
       return;

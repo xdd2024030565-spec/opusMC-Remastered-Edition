@@ -156,6 +156,15 @@ class LoadingScreen extends MenuScreen {
       }
     }];
   }
+  // (the message and the server's state, for UI.draw to lay under a multiplayer wait - the panel itself is this
+  // screen's background; single player's waits still draw their own bar in drawExtra below)
+  waitText() {
+    const g = this.game,
+      n = g.world ? g.world.chunks.size : 0;
+    const msg = (this.text || '正在生成地形…').replace(/…$/, '');
+    if (!n) return g.net ? `${msg}…（服务器尚未发送区块：标题提示点击左键时请点一下）` : `${msg}…`;
+    return `${msg}… 区块 ${n}`;
+  }
   drawExtra(ui) {
     const c = ui.ctx,
       g = this.game,
@@ -168,17 +177,30 @@ class LoadingScreen extends MenuScreen {
       if (secs >= 120) Font.center(c, '等太久的话，可以先加入正在玩的公开房间，或者在「联机」里开本地房间', ui.w / 2, ui.h / 2 + 30, '#FFFF55');
       return;
     }
-    const msg = this.text || '正在生成地形…';
-    Font.center(c, msg, ui.w / 2, ui.h / 2 - 20, '#FFFFFF');
-    const p = g.loadProgress || 0,
-      bw = 182,
-      bx = Math.floor(ui.w / 2 - bw / 2),
-      by = Math.floor(ui.h / 2);
-    c.fillStyle = '#808080';
-    c.fillRect(bx, by, bw, 3);
-    c.fillStyle = '#80FF80';
-    c.fillRect(bx, by, Math.floor(bw * p), 3);
-    Font.center(c, `区块: ${g.world ? g.world.chunks.size : 0}`, ui.w / 2, by + 10, '#A0A0A0');
+    // (a login server sends no chunk until the title's「单击左键以加入」click arrives: say so while nothing came)
+    // (a multiplayer wait with a server title shows waitText() instead - see UI.draw)
+    if (!(g.net && g.ui && g.ui.mainTitle)) {
+      Font.center(c, this.text || '正在生成地形…', ui.w / 2, ui.h / 2 - 20, '#FFFFFF');
+      const p = g.loadProgress || 0,
+        bw = 182,
+        bx = Math.floor(ui.w / 2 - bw / 2),
+        by = Math.floor(ui.h / 2);
+      c.fillStyle = '#808080';
+      c.fillRect(bx, by, bw, 3);
+      c.fillStyle = '#80FF80';
+      c.fillRect(bx, by, Math.floor(bw * p), 3);
+      Font.center(c, `区块: ${g.world ? g.world.chunks.size : 0}`, ui.w / 2, by + 10, '#A0A0A0');
+      if (g.net && !(g.world && g.world.chunks.size)) Font.center(c, '等待服务器…（若标题提示点击左键加入，请点一下）', ui.w / 2, by + 26, '#FFFF55');
+    } else {
+      const p = g.loadProgress || 0,
+        bw = 182,
+        bx = Math.floor(ui.w / 2 - bw / 2),
+        by = Math.floor(ui.h / 2 + 60);
+      c.fillStyle = 'rgba(60,60,60,0.8)';
+      c.fillRect(bx, by, bw, 3);
+      c.fillStyle = '#80FF80';
+      c.fillRect(bx, by, Math.floor(bw * p), 3);
+    }
   }
 }
 

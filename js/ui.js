@@ -267,12 +267,17 @@ class UI {
       t: now
     };
     (part === 'sub' ? this.subTitle : this.mainTitle).parts = parts;
+    // (main and subtitle keep their own clock, as vanilla: 4U4N clears the title and then sets the subtitle
+    // 「单击左键以加入」, and one shared start time left the subtitle barely visible)
     this.titleStart = now;
+    if (part === 'sub') this.subStart = now;else this.mainStart = now;
   }
   clearTitle() {
     this.mainTitle = null;
     this.subTitle = null;
     this.titleStart = 0;
+    this.mainStart = 0;
+    this.subStart = 0;
   }
   message(text, color = '#FFFFFF') {
     this.chat.push({
@@ -773,6 +778,46 @@ class UI {
   }
 
   // ---- HUD ---------------------------------------------------------------------------
+  // 服务器大标题 / 副标题（原版 Title 渲染：居中、放大、淡入淡出）。
+  // 时长来自服务器的 set_title_time（tick，20 tick = 1 秒），缺省用原版默认 10/70/20。
+  // (also drawn while a multiplayer join is still loading: login servers put 「单击左键以加入」in their subtitle
+  // and send no chunk until the click happens - see draw())
+  titleOverlay(c, W, H) {
+    if (!this.mainTitle && !this.subTitle) return;
+    const draw = (msg, start, x, y, scale) => {
+      const tt = this.titleTimes || { fadeIn: 10, stay: 70, fadeOut: 20 },
+        total = (tt.fadeIn + tt.stay + tt.fadeOut) * 50,
+        el = performance.now() - (start || performance.now());
+      if (el > total) {
+        if (msg === this.mainTitle) this.mainTitle = null;else this.subTitle = null;
+        return;
+      }
+      const fadeInMs = tt.fadeIn * 50,
+        fadeOutMs = tt.fadeOut * 50;
+      let a = 1;
+      if (el < fadeInMs) a = el / Math.max(1, fadeInMs);else if (el > total - fadeOutMs) a = Math.max(0, (total - el) / Math.max(1, fadeOutMs));
+      // (the colour of each run comes from the server: 4U4N's「已登录成功」is #55FF55, not white)
+      c.globalAlpha = a;
+      const width = Font.width(msg.text) * scale;
+      let left = x - Math.floor(width / 2);
+      for (const [text, color] of msg.parts || [[msg.text]]) left = Font.draw(c, text, left, y, color || '#FFFFFF');
+      c.globalAlpha = 1;
+    };
+    if (this.mainTitle) draw(this.mainTitle, this.mainStart, W / 2, H / 2 - 20, 3);
+    if (this.subTitle) draw(this.subTitle, this.subStart, W / 2, H / 2 + 20, 1);
+    c.textAlign = 'left';
+  }
+  // ---- HUD ---------------------------------------------------------------------------
+  // (the wait's own text, thin strip at the bottom; the server's title and chat go through the middle, see draw())
+  drawWaitText(c, W, H) {
+    const text = this.loadText;
+    if (!text) return;
+    c.globalAlpha = 0.35;
+    c.fillStyle = '#000';
+    c.fillRect(0, H / 2 + 32, W, 12);
+    c.globalAlpha = 1;
+    Font.center(c, text, W / 2, H / 2 + 35, '#A0A0A0');
+  }
   drawHUD() {
     const g = this.game,
       p = g.player,
@@ -945,40 +990,7 @@ class UI {
     if (this.actionBar && performance.now() - this.actionBar.t < 2500) Font.center(c, this.actionBar.text, W / 2, H - (p.creative ? 50 : 70), this.actionBar.color || '#FFFFFF');
     // 服务器大标题 / 副标题（原版 Title 渲染：居中、放大、淡入淡出）。
     // 时长来自服务器的 set_title_time（tick，20 tick = 1 秒），缺省用原版默认 10/70/20。
-    if (this.mainTitle || this.subTitle) {
-      const tt = this.titleTimes || {
-          fadeIn: 10,
-          stay: 70,
-          fadeOut: 20
-        },
-        total = (tt.fadeIn + tt.stay + tt.fadeOut) * 50,
-        el = performance.now() - (this.titleStart || performance.now());
-      if (el > total) {
-        this.mainTitle = null;
-        this.subTitle = null;
-        this.titleStart = 0;
-      } else {
-        const fadeInMs = tt.fadeIn * 50,
-          fadeOutMs = tt.fadeOut * 50;
-        let a = 1;
-        if (el < fadeInMs) a = el / Math.max(1, fadeInMs);else if (el > total - fadeOutMs) a = Math.max(0, (total - el) / Math.max(1, fadeOutMs));
-        c.globalAlpha = a;
-        const title = (msg, x, y) => {
-          let left = x - Math.floor(Font.width(msg.text) / 2);
-          for (const [text,color] of msg.parts || [[msg.text]]) left = Font.draw(c,text,left,y,color || '#FFFFFF');
-        };
-        if (this.mainTitle) {
-          c.save();
-          c.translate(W / 2, H / 2 - 20);
-          c.scale(3, 3);
-          title(this.mainTitle, 0, 0);
-          c.restore();
-        }
-        if (this.subTitle) title(this.subTitle, W / 2, H / 2 + 20);
-        c.globalAlpha = 1;
-        c.textAlign = 'left';
-      }
-    }
+    this.titleOverlay(c, W, H);
     // boss bars (vanilla BossHealthOverlay): the dragon's (pink), the withers' (purple), the raids' (red, in tenths), one
     // under another
     const bars = [];
@@ -1344,11 +1356,13 @@ class UI {
 
   // ---- frame ------------------------------------------------------------------------------
   draw() {
-    const c = this.ctx;
     // (a page with no size - an app web view in the background or a frame folded away: the vignette copy, made the
     // canvas's size, could not be drawn - telemetry 11-02/03 'canvas element with a width or height of 0' - and there is
     // nothing to see anyway: nothing drawn until it has a size again, which resize() gives it)
     if (!this.canvas.width || !this.canvas.height) return;
+    const c = this.ctx;
+    // (a multiplayer wait with the server's text over it - set by the play branch below and read again by the mouse)
+    this.loadingOverlay = false;
     c.setTransform(1, 0, 0, 1, 0, 0);
     c.clearRect(0, 0, this.canvas.width, this.canvas.height);
     c.setTransform(this.scale, 0, 0, this.scale, 0, 0);
@@ -1364,9 +1378,22 @@ class UI {
     if (g.state === 'play') {
       this.drawOverlays();
       this.drawHUD();
+    } else if (g.state === 'loading' && g.net) {
+      // (only a multiplayer wait is drawn here - the single-player generator's own bar lives in its LoadingScreen;
+      // the wait's panel is drawn below, its own background would hide what a server sent)
     }
+    this.loadingWait = g.state === 'loading' && !!g.net;
     this.wantBlur = false;
-    if (this.screen) this.screen.draw(this);
+    if (this.loadingWait) {
+      // a server's title and chat are not drawn at all if this is left to the play state: login servers say
+      // 「单击左键以加入」here and never send a chunk until the click, so the wait never ends (4U4N, 2026-12-13)
+      // (the panel that covers the screen is the screen own background; the wait's bar rides at the bottom)
+      this.loadingOverlay = true;
+      this.loadText = this.screen && this.screen.waitText ? this.screen.waitText() : null;
+      if (this.mainTitle || this.subTitle) this.titleOverlay(c, this.w, this.h);
+      this.drawChat();
+      this.drawWaitText(c, this.w, this.h);
+    } else if (this.screen) this.screen.draw(this);
     if (typeof UnlockSparks !== 'undefined') UnlockSparks.draw(this); // (account.js: something just unlocked)
     if (this.wantBlur !== !!this.blurOn) {
       this.blurOn = this.wantBlur;
@@ -1550,7 +1577,8 @@ class UI {
     [this.mouse.x, this.mouse.y] = this.toGui(ev);
     this.mouse.down = true;
     this.mouse.button = ev.button;
-    if (ev.button === 0 && this.screen && this.screen.isChat && this.chatLinks) {
+    // a login server's title says 「单击左键以加入」: that click is meant for the title, not the chat's links
+    if (ev.button === 0 && this.screen && this.screen.isChat && !this.loadingOverlay && this.chatLinks) {
       for (const l of this.chatLinks) {
         if (this.mouse.x >= l.x && this.mouse.x < l.x + l.w && this.mouse.y >= l.y && this.mouse.y < l.y + l.h) {
           if (l.click) this.runClick(l.click);else this.openUrl(l.url);
