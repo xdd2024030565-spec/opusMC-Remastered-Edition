@@ -263,6 +263,7 @@ function nearNames(n) {
 }
 const nearCache = new Map();
 function mapVanillaStateNear(str) {
+  if (str.startsWith('minecraft:')) str = str.slice(10);
   const exact = mapVanillaState(str);
   if (exact) return exact;
   let r = nearCache.get(str);

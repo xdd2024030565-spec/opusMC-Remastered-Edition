@@ -32,7 +32,7 @@ function stateProps(d, b, sid) {
     const v = idx % cnt;
     idx = Math.floor(idx / cnt);
     parts.unshift(st.name + '=' + (st.type === 'bool'
-      ? (v ? 'true' : 'false')
+      ? (v ? 'false' : 'true')
       : (st.values ? st.values[v] : String(v))));
   }
   return parts.join(',');

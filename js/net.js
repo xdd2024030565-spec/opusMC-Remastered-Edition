@@ -424,14 +424,10 @@ class NetClient {
           t: performance.now(),
           color: m.color
         };else {
-          for (const l of String(m.text).split('\n')) {
-            g.ui.message(l, m.color);
-            // 服务器带了颜色片段时按片段上色（玩家名/物品名不再统一刷白）；
-            // 带 clickEvent 的（「[点击此处打开签到界面]」）记下动作，drawChat 里做成可点区域。
-            const added = g.ui.chat[g.ui.chat.length - 1];
-            if (added && !added.parts && Array.isArray(m.parts) && m.parts.length) added.parts = m.parts;
-            if (added && m.click && m.click.value) added.click = m.click;
-          }
+          // chatWrap handles line breaks once, keeping each action on its original span.
+          g.ui.message(String(m.text), m.color);
+          const added = g.ui.chat[g.ui.chat.length - 1];
+          if (Array.isArray(m.parts) && m.parts.length) added.parts = m.parts;
         }
         break;
       // 服务器的大标题/副标题（联机中转转发来的 set_title_text / set_title_subtitle），
@@ -439,7 +435,7 @@ class NetClient {
       // 注意：不能叫 `title` —— js/minigame.js 的 MG.types 里已经占了 'title'，
       // 它会把这个消息吞掉不再往下传（表现为「服务器发了标题但屏幕上什么都没有」）。
       case 'stitle':
-        g.ui.setTitlePart(m.kind === 'subtitle' ? 'sub' : 'main', m.text);
+        g.ui.setTitlePart(m.kind === 'subtitle' ? 'sub' : 'main', m.text, m.parts);
         break;
       case 'stitletime':
         g.ui.titleTimes = {

@@ -257,7 +257,7 @@ class UI {
   }
   // 服务器大标题（联机时中转转发 set_title_text / set_title_subtitle）。
   // 原版行为：主标题和副标题各自独立设置，连续设置时沿用当前时间参数重新计时。
-  setTitlePart(part, text) {
+  setTitlePart(part, text, parts) {
     const now = performance.now();
     if (part === 'sub') this.subTitle = {
       text: text === undefined ? '' : String(text),
@@ -266,7 +266,8 @@ class UI {
       text: text === undefined ? '' : String(text),
       t: now
     };
-    if (this.mainTitle || this.subTitle) this.titleStart = now;
+    (part === 'sub' ? this.subTitle : this.mainTitle).parts = parts;
+    this.titleStart = now;
   }
   clearTitle() {
     this.mainTitle = null;
@@ -962,15 +963,18 @@ class UI {
         let a = 1;
         if (el < fadeInMs) a = el / Math.max(1, fadeInMs);else if (el > total - fadeOutMs) a = Math.max(0, (total - el) / Math.max(1, fadeOutMs));
         c.globalAlpha = a;
-        c.textAlign = 'center';
+        const title = (msg, x, y) => {
+          let left = x - Math.floor(Font.width(msg.text) / 2);
+          for (const [text,color] of msg.parts || [[msg.text]]) left = Font.draw(c,text,left,y,color || '#FFFFFF');
+        };
         if (this.mainTitle) {
           c.save();
           c.translate(W / 2, H / 2 - 20);
           c.scale(3, 3);
-          Font.center(c, this.mainTitle.text, 0, 0, '#FFFFFF');
+          title(this.mainTitle, 0, 0);
           c.restore();
         }
-        if (this.subTitle) Font.center(c, this.subTitle.text, W / 2, H / 2 + 20, '#FFFFFF');
+        if (this.subTitle) title(this.subTitle, W / 2, H / 2 + 20);
         c.globalAlpha = 1;
         c.textAlign = 'left';
       }
@@ -1078,13 +1082,17 @@ class UI {
         // 粗估横坐标：等宽字体里中文 8px、ASCII 才 6px，这里按 Font 的实际宽度算前缀
         const pre = String(text).slice(0, l.at);
         const x = 4 + Font.width(pre);
-        this.chatLinks.push({ x, y: y - 9, w: Font.width(l.url), h: 10, url: l.url });
+        this.chatLinks.push({ x, y: y - 1, w: Font.width(String(text).slice(l.at,l.at+l.len)), h: 10, url: l.url });
       }
     };
     // (a row: [text, colour] runs - an administrator's coloured name; null is the message's own colour)
     const row = (m, r) => {
       let x = 4;
-      for (const [t, col] of r) x = Font.draw(c, t, x, y, col || m.color);
+      for (const [t, col, click] of r) {
+        const left = x;
+        x = Font.draw(c,t,x,y,col || m.color);
+        if (click && open) this.chatLinks.push({x:left,y:y-1,w:x-left,h:10,click});
+      }
     };
     let pinRows = 0;
     if (pin && now >= pin.until) {
@@ -1116,8 +1124,6 @@ class UI {
       row(m, r);
       // 同一行的多个颜色片段拼回完整文本后找网址，按实际 x 记录可点区域
       trackLinks(m, r.map(x => x[0]).join(''));
-      // 服务器在聊天组件里给了 clickEvent（「[点击此处打开签到界面]」）：整行记成可点区域。
-      if (m.click && m.click.value) this.chatLinks.push({ x: 4, y: y - 9, w: Math.min(316, Font.width(r.map(x => x[0]).join(''))), h: 10, click: m.click });
       c.globalAlpha = 1;
       y -= 10;
     }
@@ -1132,7 +1138,7 @@ class UI {
       rows = [],
       MAX = 316,
       SP = Font.charW(' ');
-    for (const [t, col] of m.parts || [[m.text, null]]) for (const s of String(t !== null && t !== void 0 ? t : '')) ch.push([s, col]);
+    for (const [t, col, click] of m.parts || [[m.text, null]]) for (const s of String(t !== null && t !== void 0 ? t : '')) ch.push([s, col, click]);
     let st = 0,
       w = 0,
       sp = -1,
@@ -1141,7 +1147,7 @@ class UI {
       const r = ind ? [[' ', null]] : [];
       for (let i = a; i < b; i++) {
         const last = r[r.length - 1];
-        if (last && last[1] === ch[i][1] && (r.length > 1 || !ind)) last[0] += ch[i][0];else r.push([ch[i][0], ch[i][1]]);
+        if (last && last[1] === ch[i][1] && last[2] === ch[i][2] && (r.length > 1 || !ind)) last[0] += ch[i][0];else r.push(ch[i].slice());
       }
       rows.push(r);
     };
@@ -1544,11 +1550,9 @@ class UI {
     [this.mouse.x, this.mouse.y] = this.toGui(ev);
     this.mouse.down = true;
     this.mouse.button = ev.button;
-    // 聊天栏里的网址：点中就直接打开。聊天没打开时也认（浏览器的鼠标本来就解锁着，
-    // 玩家看到「点击打开」却点不动更迷惑），打开后仍会正常走原来的点击逻辑。
-    if (ev.button === 0 && this.chatLinks && this.chatLinks.length) {
+    if (ev.button === 0 && this.screen && this.screen.isChat && this.chatLinks) {
       for (const l of this.chatLinks) {
-        if (this.mouse.x >= l.x && this.mouse.x <= l.x + l.w && this.mouse.y >= l.y && this.mouse.y <= l.y + l.h) {
+        if (this.mouse.x >= l.x && this.mouse.x < l.x + l.w && this.mouse.y >= l.y && this.mouse.y < l.y + l.h) {
           if (l.click) this.runClick(l.click);else this.openUrl(l.url);
           return;
         }
@@ -1556,40 +1560,17 @@ class UI {
     }
     if (this.screen && this.screen.mouseDown) this.screen.mouseDown(this, this.mouse.x, this.mouse.y, ev.button, ev.shiftKey);
   }
-  // 打开聊天里的外部链接：PC 上开新标签页，手机/被拦截时退化成提示。
   openUrl(url) {
-    if (!url) return;
-    this.message('打开链接 ' + url, '#55FFFF');
-    try {
-      const w = window.open(url, '_blank', 'noopener,noreferrer');
-      if (!w) location.href = url;
-    } catch (e) {
-      try { location.href = url; } catch (e2) {}
-    }
+    let target;
+    try { target = new URL(url); } catch { return; }
+    if (!['http:', 'https:'].includes(target.protocol)) return;
+    window.open(target.href, '_blank', 'noopener,noreferrer');
   }
-  // 聊天组件里的 clickEvent（原版行为）：
-  //   run_command/suggest_command ⇒ 当成命令发出去；open_url ⇒ 开浏览器；其它忽略。
   runClick(c) {
-    if (!c || !c.value) return;
-    const a = String(c.action || '').toLowerCase();
-    const v = String(c.value);
-    if (a === 'open_url') {
-      this.openUrl(v);
-      return;
-    }
-    if (a === 'run_command' || a === 'suggest_command') {
-      const cmd = v.startsWith('/') ? v.slice(1) : v;
-      const g = this.game;
-      if (g && g.net && g.net.chat) {
-        // 签到/领取一类的 UI 命令直接执行；游戏里也照原版把这行命令留在输入框
-        this.message('执行命令 /' + cmd, '#55FFFF');
-        try { g.net.chat('/' + cmd); } catch (e) {}
-      } else {
-        this.message('仅在联机中可用：/' + cmd, '#AAAAAA');
-      }
-      return;
-    }
-    if (v) this.message('该提示不可点击', '#AAAAAA');
+    if (!c || typeof c.value !== 'string' || /[\r\n]/.test(c.value)) return;
+    if (c.action === 'open_url') return this.openUrl(c.value);
+    if (c.action === 'suggest_command') return this.open(new ChatScreen(this.game, c.value));
+    if (c.action === 'run_command' && c.value.startsWith('/') && this.game.net) this.game.net.chat(c.value);
   }
   mouseUp(ev) {
     [this.mouse.x, this.mouse.y] = this.toGui(ev);

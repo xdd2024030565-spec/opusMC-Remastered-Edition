@@ -25,6 +25,7 @@ const { WebSocketServer } = require('ws');
 const mc = require('minecraft-protocol');
 const mcDataOf = require('minecraft-data');
 const { buildStates } = require('./states');
+const { Vec3 } = require('vec3');
 
 // ---------------------------------------------------------------------------
 // .env 支持：Node 19 及更早不支持 `node --env-file`，托管面板又常常只写 .env
@@ -157,10 +158,11 @@ class Session {
   close() {
     if (this.closed) return;
     this.closed = true;
+    clearInterval(this.swingTimer);
     this.clearLoginWatchdog();
     try { this.client && this.client.end('bridge closed'); } catch (e) {}
     try { this.ws.close(); } catch (e) {}
-    live = Math.max(0, live - 1);
+
   }
 
   // ---- 连到真实服务器 ------------------------------------------------------
@@ -186,6 +188,7 @@ class Session {
     } catch (e) {
       LOG('ping failed (continue anyway):', e.message);
     }
+    if (this.closed) return;
     // MOTD 里的版本名经常骗人（"Velocity 1.7.2-26.3" 其实是 1.21.11；"Requires MC 1.8 / 1.21" 也可能只收新版本）。
     // 唯一可靠的是 ping 回包里的协议号。
     const proto = info && info.version && info.version.protocol;
@@ -355,10 +358,10 @@ class Session {
     }
     switch (n) {
       case 'set_title_text':
-        this.send({ t: 'stitle', text: chatText(data.text !== undefined ? data.text : data), kind: 'title' });
+        this.send({ t: 'stitle', ...chatPayload(data.text !== undefined ? data.text : data), kind: 'title' });
         break;
       case 'set_title_subtitle':
-        this.send({ t: 'stitle', text: chatText(data.text !== undefined ? data.text : data), kind: 'subtitle' });
+        this.send({ t: 'stitle', ...chatPayload(data.text !== undefined ? data.text : data), kind: 'subtitle' });
         break;
       case 'set_title_time':
         // 淡入/停留/淡出（tick）。客户端只用来决定停留时长。
@@ -770,21 +773,17 @@ class Session {
       if (target < 0 || target >= 24) continue;
       const sec = ch.sections[s];
       if (!sec || !sec.data) continue;
+      // 段接口随协议变化；列接口统一接收局部 x/z 和世界 y，不是线性下标。
       const ids = new Uint16Array(4096);
+      const pos = new Vec3(0, 0, 0);
       try {
-        // 【重要】必须用 sec.get(i)，不能用 sec.data.get(i)：
-        //   data 是一个调色板容器（PaletteContainer），data.get(i) 返回的是「调色板索引」，
-        //   还要再查 palette 才得 stateId；只有 sec.get(i) 帮你做了这层翻译
-        //   （prismarine-chunk CommonChunkSection.getBlock / PaletteContainer.get 的区别）。
-        //   用错就表现为「地形变成一片乱七八糟的方框」——索引被当成 stateId 去查 states 表了。
-        //   i 的序是 (y&15)<<8 | (z&15)<<4 | (x&15)，与客户端索引序一致。
-        for (let i = 0; i < 4096; i++) ids[i] = sec.get(i);
-      } catch (e) {
-        if (process.env.DEBUG_CHUNK && (!this._dbgErr || this._dbgErr < 12)) {
-          this._dbgErr = (this._dbgErr || 0) + 1;
-          LOG('DBG section ' + s + ' get failed: ' + e.message);
+        for (let i = 0; i < 4096; i++) {
+          pos.set(i & 15, serverMinY + s * 16 + (i >> 8), (i >> 4) & 15);
+          ids[i] = ch.getBlockStateId(pos);
         }
-        continue;
+      } catch (e) {
+        LOG('chunk read failed:', this.version, cx, cz, s, e.message);
+        return null;
       }
       // 调色板压缩（stateId 就是 states 数组下标，客户端 map[raw] 会翻译成方块）
       const pal = [], idxOf = new Map(), idx = new Uint16Array(4096);
@@ -981,102 +980,48 @@ const MC_COLORS = {
   white: '#FFFFFF'
 };
 function mcColor(name) {
+  if (/^#[0-9a-f]{6}$/i.test(name)) return name;
   return MC_COLORS[String(name || '').toLowerCase()] || null;
 }
 
-// 把服务器的聊天组件拆成 [文本, 颜色] 片段。客户端 drawChat 的 `parts` 就是按这个逐段上色的。
-// 颜色是继承的（原版行为）：子节点没写 color 就沿用父节点的。
+// Keep events on their own spans, including inherited styles and modern command/url fields.
 function chatParts(m) {
   const out = [];
-  const walk = (node, col) => {
-    if (node == null) return;
-    if (typeof node === 'string') {
-      if (node) out.push([node, col]);
-      return;
-    }
-    if (typeof node === 'number' || typeof node === 'boolean') {
-      out.push([String(node), col]);
-      return;
-    }
+  function walk(node, color, click, depth) {
+    if (node == null || depth > 48 || Buffer.isBuffer(node)) return;
     if (Array.isArray(node)) {
-      for (const e of node) walk(e, col);
+      for (const child of node) walk(child, color, click, depth + 1);
       return;
     }
-    if (Buffer.isBuffer(node)) return;
-    const c = mcColor(node.color) || col;
-    if (node.text !== undefined) {
-      if (node.text && typeof node.text === 'object') walk(node.text, c);
-      else if (String(node.text)) out.push([String(node.text), c]);
-    }
-    if (node.translate !== undefined) {
-      out.push([String(node.translate), c]);
-      const w = Array.isArray(node.with) ? node.with : node.with ? [node.with] : [];
-      for (const e of w) walk(e, c);
-    }
-    const ex = Array.isArray(node.extra) ? node.extra : node.extra ? [node.extra] : [];
-    for (const e of ex) walk(e, c);
-  };
-  try {
-    walk(plainNbt(m), null);
-  } catch (e) {
-    return [];
-  }
-  return out;
-}
-
-// 一条聊天消息：纯文本 + 颜色片段 + 第一段可点击动作（原版 clickEvent）。
-// 服务器的「[点击此处打开签到界面]」这类提示靠 clickEvent 才点得动。
-function chatPayload(m) {
-  const text = chatText(m);
-  const parts = chatParts(m);
-  const click = chatClick(m);
-  const out = { text, color: parts.length ? parts[0][1] || '#FFFFFF' : '#FFFFFF' };
-  if (parts.length) out.parts = parts;
-  if (click) out.click = click;
-  return out;
-}
-
-// 递归找第一个 clickEvent：{action:'run_command'|'open_url'|'suggest_command', value}
-function chatClick(m) {
-  const seen = new Set();
-  const walk = (node, depth) => {
-    if (node == null || depth > 8) return null;
-    if (typeof node === 'string' || typeof node === 'number' || typeof node === 'boolean') return null;
-    if (Buffer.isBuffer(node)) return null;
-    if (Array.isArray(node)) {
-      for (const e of node) {
-        const r = walk(e, depth + 1);
-        if (r) return r;
+    if (typeof node !== 'object') {
+      for (const part of String(node).split(/(§[0-9a-fr])/i)) {
+        if (/^§[0-9a-fr]$/i.test(part)) {
+          const names = 'black dark_blue dark_green dark_aqua dark_red dark_purple gold gray dark_gray blue green aqua red light_purple yellow white'.split(' ');
+          color = mcColor(names[parseInt(part[1],16)]) || '#FFFFFF';
+        } else if (part) out.push(click ? [part,color,click] : [part,color]);
       }
-      return null;
+      return;
     }
-    if (seen.has(node)) return null;
-    seen.add(node);
+    color = mcColor(node.color) || color;
     const ce = node.clickEvent || node.click_event;
-    if (ce && typeof ce === 'object') {
-      const action = String(ce.action && ce.action.value !== undefined ? ce.action.value : ce.action || '');
-      const value = ce.value !== undefined ? ce.value : ce.command !== undefined ? ce.command : ce.url;
-      const v = typeof value === 'object' && value !== null ? value.value : value;
-      if (v !== undefined && v !== null && v !== '') return { action, value: String(v) };
+    if (ce) {
+      const value = ce.value ?? ce.command ?? ce.url;
+      click = typeof value === 'string' && ['open_url','run_command','suggest_command'].includes(ce.action) ? {action:ce.action,value} : null;
     }
-    const ex = Array.isArray(node.extra) ? node.extra : node.extra ? [node.extra] : [];
-    for (const e of ex) {
-      const r = walk(e, depth + 1);
-      if (r) return r;
-    }
-    if (node.text && typeof node.text === 'object') {
-      const r = walk(node.text, depth + 1);
-      if (r) return r;
-    }
-    return null;
-  };
-  try {
-    return walk(plainNbt(m), 0);
-  } catch (e) {
-    return null;
+    for (const child of [node.text, node.translate, node.with, node.extra]) walk(child, color, click, depth + 1);
   }
+  let root = plainNbt(m);
+  if (typeof root === 'string' && /^[{[]/.test(root.trim())) {
+    try { root = JSON.parse(root); } catch { /* plain message */ }
+  }
+  walk(root, null, null, 0);
+  return out;
 }
-
+function chatPayload(m) {
+  const parts = chatParts(m);
+  if (!parts.length) return {text:chatText(m), color:'#FFFFFF'};
+  return {text:parts.map(p=>p[0]).join(''), color:'#FFFFFF', parts};
+}
 
 // 把 minecraft-protocol 解出的 NBT 树转成普通 JS 值，便于读 show_dialog 的 inputs/actions。
 // NBT 节点形如 {type:'compound'|'list'|'string'|'byte'|'int'…, value:...}。
@@ -1286,6 +1231,8 @@ wss.on('connection', (ws, req) => {
 
     // 服务器列表的 ping：{t:'ping', host, port}
     if (m.t === 'ping') {
+      // 游戏内心跳没有 host，不要把它当成服务器列表探测。
+      if (session && !m.host) return session.send({ t: 'pong', i: m.i });
       if (!hostAllowed(m.host)) {
         ws.send(JSON.stringify({ t: 'error', msg: '不允许连接 ' + m.host }));
         return;
@@ -1329,13 +1276,11 @@ wss.on('connection', (ws, req) => {
     if (session) session.onClientMessage(m);
   });
 
-  ws.on('close', () => {
-    LOG('ws closed, live=' + (live - 1));
-    if (session) session.close(); else live = Math.max(0, live - 1);
+  ws.once('close', () => {
+    live = Math.max(0, live - 1);
+    if (session) session.close();
   });
-  ws.on('error', () => {
-    if (session) session.close(); else live = Math.max(0, live - 1);
-  });
+  ws.on('error', () => { if (session) session.close(); });
 });
 
 process.on('SIGINT', () => { LOG('bye'); process.exit(0); });
