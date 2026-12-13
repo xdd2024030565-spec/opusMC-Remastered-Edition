@@ -122,7 +122,10 @@ class Session {
     this.password = String(hello.password || '');
     this.authHandled = false;
     this.autoClicked = false;
+    this.swingTimer = null;
+    this.chunkCount = 0;
     this.version = '';
+    this.mode = ''; // 服务器给的游戏模式，login/respawn 时透传给客户端
     this.states = null;
     this.stateIndex = new Map(); // "minecraft:stone" -> stateId（用于反向）
     this.entityId = 1;
@@ -279,12 +282,15 @@ class Session {
     // 2) login：dimension 名要在客户端的三个维度之一
     const dim = dimOf(c.game && c.game.dimension);
     this.entityId = (c.entity && c.entity.id) || 1;
+    // 服务器可能在 login 之后才发 game_mode（也有在 login 前就进的），
+    // 这里用已记下的模式，避免进服瞬间被重置成生存又被服务器改回来。
+    const startMode = this.mode || 'survival';
     this.send({
       t: 'login',
       eid: this.entityId,
       dim,
       minY: -64,
-      mode: 'survival'
+      mode: startMode
     });
     // 3) 传送到服务器给的位置（否则客户端从 (0.5,100,0.5) 掉下去）
     const p = this.playerPosFromServer();
@@ -311,21 +317,64 @@ class Session {
     const n = meta.name;
     const c = this.client;
     if (VERBOSE_PKTS) LOG('  PKT <-', n);
-    // 大厅门禁：标题/副标题提示「单击左键 / 点击加入」时，代发一次左键挥手。
-    // 服务器要的就是 arm_animation；发一次即开始加载区块。
+    // 1.21 起客户端进 play 后必须先回一个 player_loaded（原版行为），
+    // 服务器才会认为「玩家已就绪」并开始下发区块（level_chunks_load_start 之后的地形）。
+    // 缺这一步的典型症状：服务器一直卡在「单击左键以加入」/ 一片混乱地形。
+    if (n === 'login' || n === 'respawn') {
+      try {
+        c.write('player_loaded', {});
+      } catch (e) {}
+    }
+    // 大厅门禁：标题/副标题提示「单击左键 / 点击加入」时，代发左键挥手。
+    // 服务器要的就是 arm_animation；一直在发直到区块真的来了才停（4U4N 只在第 1~2 次
+    // 之后的某个窗口认，发一次两次经常被忽略，所以做成短间隔重试）。
     if (AUTO_JOIN_CLICK && !this.autoClicked && this.ready &&
         (n === 'set_title_text' || n === 'set_title_subtitle' || n === 'title' || n === 'action_bar')) {
       const txt = chatText(data && (data.text !== undefined ? data.text : data));
       if (/单击左键|点击.*加入|左键.*加入|click.*join|left.?click/i.test(txt)) {
         this.autoClicked = true;
         LOG('auto-join click:', txt.slice(0, 40));
-        // 实测（4U4N）进 play 约 3 秒后挥手才触发区块加载；太早会被服务器忽略/踢。
-        const swing = () => { try { this.client.write('arm_animation', { hand: 0 }); } catch (e) {} };
-        setTimeout(swing, 2800);
-        setTimeout(swing, 3600); // 补一次，确保服务器收到
+        if (!this.swingTimer) {
+          let n2 = 0;
+          this.swingTimer = setInterval(() => {
+            if (this.closed || this.chunkCount > 0 || ++n2 > 16) {
+              clearInterval(this.swingTimer);
+              this.swingTimer = null;
+              return;
+            }
+            try {
+              this.client.write('arm_animation', { hand: 0 });
+            } catch (e) {}
+          }, 1500);
+          // 第一次立刻发，别干等一个间隔
+          try {
+            this.client.write('arm_animation', { hand: 0 });
+          } catch (e) {}
+        }
       }
     }
     switch (n) {
+      case 'set_title_text':
+        this.send({ t: 'stitle', text: chatText(data.text !== undefined ? data.text : data), kind: 'title' });
+        break;
+      case 'set_title_subtitle':
+        this.send({ t: 'stitle', text: chatText(data.text !== undefined ? data.text : data), kind: 'subtitle' });
+        break;
+      case 'set_title_time':
+        // 淡入/停留/淡出（tick）。客户端只用来决定停留时长。
+        this.send({
+          t: 'stitletime',
+          fadeIn: data.fadeIn !== undefined ? data.fadeIn : 10,
+          stay: data.stay !== undefined ? data.stay : 70,
+          fadeOut: data.fadeOut !== undefined ? data.fadeOut : 20
+        });
+        break;
+      case 'clear_titles':
+        this.send({ t: 'stitleclear', reset: !!data.reset });
+        break;
+      case 'action_bar':
+        this.send({ t: 'chat', text: chatText(data.text !== undefined ? data.text : data), color: '#FFFFFF', bar: true });
+        break;
       case 'position':
         this.playerPos = [data.x, data.y, data.z];
         // 1.20.5+：服务器在客户端确认传送前不会发任何区块（level_chunks_load_start 会挂起）。
@@ -341,19 +390,37 @@ class Session {
         this.send({ t: 'time', day: data.time !== undefined ? (data.time % 24000) : 0, rate: 20 });
         break;
       case 'game_state_change':
-        if (data.reason === 1) this.send({ t: 'rain', on: !!data.gameMode });
-        else if (data.reason === 2) this.send({ t: 'rain', level: data.gameMode / 20 });
-        else if (data.reason === 3) {
-          const modes = ['survival', 'creative', 'adventure', 'spectator'];
-          this.send({ t: 'mode', mode: modes[data.gameMode] || 'survival' });
+        // data.reason 是 mapper 解出来的**字符串**（'change_game_mode' / 'start_raining' / ...），
+        // 不是数字 1/2/3。老代码拿它和数字比较，所以天气和游戏模式**从来没生效过**——
+        // 这就是进服后一直是生存模式、服务器却把我们放进了旁观者（gamemode 2）时
+        // 玩家看起来"陷在虚空里"的根源。这里同时兼容数字（旧库/手写包）和字符串两种形式。
+        {
+          const reason = data.reason;
+          const asNum = typeof reason === 'number' ? reason
+            : ({ no_respawn_block_available: 0, start_raining: 1, stop_raining: 2,
+                 change_game_mode: 3, win_game: 4, demo_event: 5,
+                 play_arrow_animation: 6, rain_level_change: 7, rain_level: 7,
+                 thunder_level_change: 8, thunder_level: 8,
+                 pufferfish_sting: 9, elder_guardian_mob_appearance: 10,
+                 respawn_screen: 11, limited_crafting: 12 })[reason];
+          if (asNum === 1) this.send({ t: 'rain', on: true });
+          else if (asNum === 2) this.send({ t: 'rain', on: false });
+          else if (asNum === 7) this.send({ t: 'rain', level: data.gameMode / 20 });
+          else if (asNum === 3) {
+            const modes = ['survival', 'creative', 'adventure', 'spectator'];
+            const mode = modes[data.gameMode] || 'survival';
+            this.mode = mode;
+            this.send({ t: 'mode', mode });
+          }
         }
         break;
       case 'chat':
       case 'system_chat':
-        this.send({ t: 'chat', text: chatText(data.message !== undefined ? data.message : data.content), color: '#FFFFFF' });
+        // 带颜色片段和 clickEvent：客户端据此上色、并把「[点击此处打开签到界面]」这类提示做成可点
+        this.send({ t: 'chat', ...chatPayload(data.message !== undefined ? data.message : data.content) });
         break;
       case 'player_chat':
-        this.send({ t: 'chat', text: chatText(data.unsignedChatContent || data.signedChatContent || data.message), color: '#FFFFFF' });
+        this.send({ t: 'chat', ...chatPayload(data.unsignedChatContent || data.signedChatContent || data.message) });
         break;
       case 'player_info':
         this.onPlayerInfo(data);
@@ -432,7 +499,7 @@ class Session {
         this.send({ t: 'xp', level: data.level, bar: data.experience });
         break;
       case 'respawn':
-        this.send({ t: 'respawn', eid: this.entityId, dim: dimOf(data.worldName !== undefined ? data.worldName : data.dimension), minY: -64, mode: 'survival' });
+        this.send({ t: 'respawn', eid: this.entityId, dim: dimOf(data.worldName !== undefined ? data.worldName : data.dimension), minY: -64, mode: this.mode || 'survival' });
         break;
       case 'unload_chunk':
         this.send({ t: 'unload', cx: data.chunkX, cz: data.chunkZ });
@@ -482,13 +549,28 @@ class Session {
     if (this.authHandled) return; // 只处理一次，避免反复弹窗死循环
     const dialog = plainNbt(d && (d.dialog !== undefined ? d.dialog : d));
     if (!dialog || typeof dialog !== 'object') return;
-    const inputs = Array.isArray(dialog.inputs) ? dialog.inputs : dialog.inputs ? [dialog.inputs] : [];
-    const actions = Array.isArray(dialog.actions) ? dialog.actions : dialog.actions ? [dialog.actions] : [];
+    // inputs / actions 都是 NBT list，plainNbt 后是数组；但少数版本会包成
+    // {type:'list',value:{type:'compound',value:[...]}}，所以再解一次并兜住单值。
+    const listOf = (v) => {
+      let a = v;
+      if (a && typeof a === 'object' && !Array.isArray(a) && a.type === 'list') a = plainNbt(a);
+      if (a && typeof a === 'object' && !Array.isArray(a) && a.value !== undefined) a = a.value;
+      if (a && typeof a === 'object' && !Array.isArray(a) && a.type === 'compound') a = plainNbt(a);
+      if (!Array.isArray(a)) a = a ? [a] : [];
+      // 每一项也可能还包着 {type:'compound',value:{...}} 或 {value:{...}}
+      return a.map(x => {
+        if (x && typeof x === 'object' && x.type === 'compound') x = plainNbt(x);
+        if (x && typeof x === 'object' && !x.type && x.value && typeof x.value === 'object' && !Array.isArray(x.value)) x = x.value;
+        return x;
+      });
+    };
+    const inputs = listOf(dialog.inputs);
+    const actions = listOf(dialog.actions);
     const title = nbtText(dialog.title);
     LOG('show_dialog:', title || '(login dialog)', 'inputs=', inputs.map(i => i && i.key).join(','), 'actions=', actions.map(a => a && a.action && a.action.id).join(','));
 
     // 不是密码弹窗（比如纯公告）就不自动填，直接跳过，避免误点。
-    const hasPassword = inputs.some(i => /pass|密码|code|token/i.test((i.key || '') + (nbtText(i.label) || '')));
+    const hasPassword = inputs.some(i => /pass|密码|code|token/i.test(String((i && i.key) || '') + (nbtText(i && i.label) || '')));
     if (!hasPassword) {
       LOG('show_dialog: no password field, skip auto-fill');
       return;
@@ -562,7 +644,10 @@ class Session {
   // ---- 区块：MC 的分段格式 -> OpusMC 的调色板二进制帧 ---------------------
   onMapChunk(d) {
     const buf = this.encodeChunk(d);
-    if (buf) this.sendBinary(buf);
+    if (buf) {
+      this.chunkCount++;
+      this.sendBinary(buf);
+    }
   }
 
   // 1.8.x 的 map_chunk_bulk：meta=[{x,z,bitMap}...]，data 是所有区块裸 buffer
@@ -595,7 +680,10 @@ class Session {
           sections.push({ minY: s * 16, ids });
         }
         const out = this.encode1x8Sections(m.x, m.z, sections);
-        if (out) this.sendBinary(out);
+        if (out) {
+          this.chunkCount++;
+          this.sendBinary(out);
+        }
       } catch (e) {
         LOG('bulk chunk decode failed:', m.x, m.z, e.message);
       }
@@ -660,6 +748,12 @@ class Session {
           if (a.bm && bitMap !== undefined && bitMap !== null) c.load(buf, bitMap);
           else c.load(buf);
           ch = c;
+          if (!this._decodeHits) this._decodeHits = 0;
+          if (this._decodeHits < 3) {
+            this._decodeHits++;
+            LOG('chunk decode: strategy=' + JSON.stringify(a.opts) + ' bm=' + a.bm +
+              ' -> minY=' + c.minY + ' sections=' + c.sections.length);
+          }
           break;
         } catch (e) { /* 试下一种解码策略 */ }
       }
@@ -674,14 +768,24 @@ class Session {
     for (let s = 0; s < ch.sections.length; s++) {
       const target = s + offset;
       if (target < 0 || target >= 24) continue;
-      const container = ch.sections[s] && ch.sections[s].data;
-      if (!container) continue;
+      const sec = ch.sections[s];
+      if (!sec || !sec.data) continue;
       const ids = new Uint16Array(4096);
       try {
-        // container.get(i) 已统一处理 single/indirect/direct 三种容器；
-        // i 是 block index = (y&15)<<8 | (z&15)<<4 | (x&15)，与客户端索引序一致。
-        for (let i = 0; i < 4096; i++) ids[i] = container.get(i);
-      } catch (e) { continue; }
+        // 【重要】必须用 sec.get(i)，不能用 sec.data.get(i)：
+        //   data 是一个调色板容器（PaletteContainer），data.get(i) 返回的是「调色板索引」，
+        //   还要再查 palette 才得 stateId；只有 sec.get(i) 帮你做了这层翻译
+        //   （prismarine-chunk CommonChunkSection.getBlock / PaletteContainer.get 的区别）。
+        //   用错就表现为「地形变成一片乱七八糟的方框」——索引被当成 stateId 去查 states 表了。
+        //   i 的序是 (y&15)<<8 | (z&15)<<4 | (x&15)，与客户端索引序一致。
+        for (let i = 0; i < 4096; i++) ids[i] = sec.get(i);
+      } catch (e) {
+        if (process.env.DEBUG_CHUNK && (!this._dbgErr || this._dbgErr < 12)) {
+          this._dbgErr = (this._dbgErr || 0) + 1;
+          LOG('DBG section ' + s + ' get failed: ' + e.message);
+        }
+        continue;
+      }
       // 调色板压缩（stateId 就是 states 数组下标，客户端 map[raw] 会翻译成方块）
       const pal = [], idxOf = new Map(), idx = new Uint16Array(4096);
       for (let i = 0; i < 4096; i++) {
@@ -691,6 +795,10 @@ class Session {
         idx[i] = k;
       }
       out.sections[target] = { pal, idx };
+    }
+    if (process.env.DBGENC && (!this._n || this._n < 3)) {
+      this._n = (this._n || 0) + 1;
+      LOG("ENC " + cx + "," + cz + " " + out.sections.map((x, i) => i + ":" + (x ? x.pal.length + "/" + x.pal.slice(0, 5).join(",") : "-")).join(" "));
     }
     return packChunkFrame(out);
   }
@@ -745,7 +853,7 @@ class Session {
           try { c.write('arm_animation', { hand: 0 }); } catch (e) {}
           break;
         case 'chat':
-          try { c.write('chat', { message: String(m.text || '').slice(0, 256) }); } catch (e) {}
+          try { sendChat(c, this.version, String(m.text || '').slice(0, 256)); } catch (e) {}
           break;
         case 'held':
           try { c.write('held_item_slot', { slotId: m.slot | 0 }); } catch (e) {}
@@ -770,6 +878,63 @@ class Session {
 // 1.19.3+ 的 system_chat 内容是 minecraft-protocol 解出的 NBT 树：
 //   {type:'compound', value:{extra:{type:'list',value:{type:'compound',value:[...]}}}}
 // 每个节点形如 {type:'string'|'compound'|'list', value:...}，需要递归剥壳。
+// 聊天/命令发包必须按目标版本选包名和字段，否则服务端直接熔断连接。
+// 实测：连 Gamster（1.21.4）用旧的 `chat` 包发任何东西（含 `/home`）都会秒踢
+// "An internal server connection error occurred."；改用 chat_message/chat_command 立刻正常。
+// 各时代结构差异很大（minecraft-data 实测）：
+//   <=1.18.2 (758) : 只有 chat
+//   1.19~1.19.2(759/760): chat_message=[message,timestamp,salt,signature(buffer),signedPreview,(previousMessages,lastRejectedMessage)]
+//   1.19.3 (761)+   : chat_message=[message,timestamp,salt,signature?(option),offset,acknowledged(3B)]
+//   1.19.3~1.20.4   : chat_command 带 timestamp/salt/argumentSignatures/(signedPreview)/messageCount/acknowledged
+//   1.20.6 (766)+   : chat_command 简化成 [command]，签名版另走 chat_command_signed
+//   26.1   (775)    : chat_message 末尾多 u8 checksum
+// 所以这里不硬编码协议号，而是读该版本的字段定义，只填它真正有的字段。
+function chatFieldNames(d, packet) {
+  try {
+    const t = d.protocol.play.toServer.types;
+    const def = t['packet_' + packet];
+    if (!def) return null;
+    return def[1].map(f => f.name);
+  } catch (e) {
+    return null;
+  }
+}
+
+function sendChat(c, version, text) {
+  const d = mcDataOf(version);
+  const isCommand = text.charAt(0) === '/';
+  const body = isCommand ? text.slice(1) : text;
+
+  // 老版本只有 chat 包，命令也走它（保留前导斜杠）
+  if (chatFieldNames(d, 'chat_message') === null) {
+    c.write('chat', { message: text });
+    return;
+  }
+
+  const packet = isCommand && chatFieldNames(d, 'chat_command') ? 'chat_command' : 'chat_message';
+  const fields = chatFieldNames(d, packet) || [];
+  const out = {};
+  for (const f of fields) {
+    switch (f) {
+      case 'message': out.message = text; break;
+      case 'command': out.command = body; break;
+      case 'timestamp': out.timestamp = BigInt(Date.now()); break;
+      case 'salt': out.salt = BigInt(0); break;
+      case 'signature': out.signature = null; break;
+      case 'signedPreview': out.signedPreview = false; break;
+      case 'offset': out.offset = 0; break;
+      case 'acknowledged': out.acknowledged = Buffer.alloc(3); break;
+      case 'argumentSignatures': out.argumentSignatures = []; break;
+      case 'messageCount': out.messageCount = 0; break;
+      case 'previousMessages': out.previousMessages = []; break;
+      case 'lastRejectedMessage': out.lastRejectedMessage = null; break;
+      case 'checksum': out.checksum = 0; break;
+      default: break;
+    }
+  }
+  c.write(packet, out);
+}
+
 function chatText(m) {
   if (m == null) return '';
   if (typeof m === 'string') return m;
@@ -794,6 +959,124 @@ function chatText(m) {
   if (m.content !== undefined) return chatText(m.content);
   return '';
 }
+
+// 原版聊天颜色名 -> 客户端用的十六进制。服务器的聊天组件只带颜色名（green / gold / red …），
+// 以前 chatText() 把整条消息压成一个白字符串，玩家名、物品名、系统提示的颜色全丢了。
+const MC_COLORS = {
+  black: '#000000',
+  dark_blue: '#0000AA',
+  dark_green: '#00AA00',
+  dark_aqua: '#00AAAA',
+  dark_red: '#AA0000',
+  dark_purple: '#AA00AA',
+  gold: '#FFAA00',
+  gray: '#AAAAAA',
+  dark_gray: '#555555',
+  blue: '#5555FF',
+  green: '#55FF55',
+  aqua: '#55FFFF',
+  red: '#FF5555',
+  light_purple: '#FF55FF',
+  yellow: '#FFFF55',
+  white: '#FFFFFF'
+};
+function mcColor(name) {
+  return MC_COLORS[String(name || '').toLowerCase()] || null;
+}
+
+// 把服务器的聊天组件拆成 [文本, 颜色] 片段。客户端 drawChat 的 `parts` 就是按这个逐段上色的。
+// 颜色是继承的（原版行为）：子节点没写 color 就沿用父节点的。
+function chatParts(m) {
+  const out = [];
+  const walk = (node, col) => {
+    if (node == null) return;
+    if (typeof node === 'string') {
+      if (node) out.push([node, col]);
+      return;
+    }
+    if (typeof node === 'number' || typeof node === 'boolean') {
+      out.push([String(node), col]);
+      return;
+    }
+    if (Array.isArray(node)) {
+      for (const e of node) walk(e, col);
+      return;
+    }
+    if (Buffer.isBuffer(node)) return;
+    const c = mcColor(node.color) || col;
+    if (node.text !== undefined) {
+      if (node.text && typeof node.text === 'object') walk(node.text, c);
+      else if (String(node.text)) out.push([String(node.text), c]);
+    }
+    if (node.translate !== undefined) {
+      out.push([String(node.translate), c]);
+      const w = Array.isArray(node.with) ? node.with : node.with ? [node.with] : [];
+      for (const e of w) walk(e, c);
+    }
+    const ex = Array.isArray(node.extra) ? node.extra : node.extra ? [node.extra] : [];
+    for (const e of ex) walk(e, c);
+  };
+  try {
+    walk(plainNbt(m), null);
+  } catch (e) {
+    return [];
+  }
+  return out;
+}
+
+// 一条聊天消息：纯文本 + 颜色片段 + 第一段可点击动作（原版 clickEvent）。
+// 服务器的「[点击此处打开签到界面]」这类提示靠 clickEvent 才点得动。
+function chatPayload(m) {
+  const text = chatText(m);
+  const parts = chatParts(m);
+  const click = chatClick(m);
+  const out = { text, color: parts.length ? parts[0][1] || '#FFFFFF' : '#FFFFFF' };
+  if (parts.length) out.parts = parts;
+  if (click) out.click = click;
+  return out;
+}
+
+// 递归找第一个 clickEvent：{action:'run_command'|'open_url'|'suggest_command', value}
+function chatClick(m) {
+  const seen = new Set();
+  const walk = (node, depth) => {
+    if (node == null || depth > 8) return null;
+    if (typeof node === 'string' || typeof node === 'number' || typeof node === 'boolean') return null;
+    if (Buffer.isBuffer(node)) return null;
+    if (Array.isArray(node)) {
+      for (const e of node) {
+        const r = walk(e, depth + 1);
+        if (r) return r;
+      }
+      return null;
+    }
+    if (seen.has(node)) return null;
+    seen.add(node);
+    const ce = node.clickEvent || node.click_event;
+    if (ce && typeof ce === 'object') {
+      const action = String(ce.action && ce.action.value !== undefined ? ce.action.value : ce.action || '');
+      const value = ce.value !== undefined ? ce.value : ce.command !== undefined ? ce.command : ce.url;
+      const v = typeof value === 'object' && value !== null ? value.value : value;
+      if (v !== undefined && v !== null && v !== '') return { action, value: String(v) };
+    }
+    const ex = Array.isArray(node.extra) ? node.extra : node.extra ? [node.extra] : [];
+    for (const e of ex) {
+      const r = walk(e, depth + 1);
+      if (r) return r;
+    }
+    if (node.text && typeof node.text === 'object') {
+      const r = walk(node.text, depth + 1);
+      if (r) return r;
+    }
+    return null;
+  };
+  try {
+    return walk(plainNbt(m), 0);
+  } catch (e) {
+    return null;
+  }
+}
+
 
 // 把 minecraft-protocol 解出的 NBT 树转成普通 JS 值，便于读 show_dialog 的 inputs/actions。
 // NBT 节点形如 {type:'compound'|'list'|'string'|'byte'|'int'…, value:...}。
@@ -1060,5 +1343,5 @@ process.on('SIGINT', () => { LOG('bye'); process.exit(0); });
 
 // 直接运行时才真正监听端口；被 require 时只导出工具函数（供验证脚本用）
 if (require.main === module) startServer();
-module.exports = { packChunkFrame, Session, statesFor, pickVersion, versionByProtocol, chatText, dimOf };
+module.exports = { packChunkFrame, Session, statesFor, pickVersion, versionByProtocol, chatText, chatParts, chatPayload, dimOf };
 

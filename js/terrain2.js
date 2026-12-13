@@ -162,6 +162,10 @@ const FACE_META = {
   south: 5
 };
 function mapVanillaState(str) {
+  // 服务器的状态名带命名空间（`minecraft:stone[snowy=false]`），本游戏的 BID 键不带
+  // （`stone`）。不剥掉前缀时 BID[name] 永远是 undefined，整张方块表都会映射成空气
+  // ——表现就是联机时地形全空（或只剩零星几格）。
+  if (str.startsWith('minecraft:')) str = str.slice(10);
   const k = str.indexOf('['),
     name = k < 0 ? str : str.slice(0, k),
     props = {};

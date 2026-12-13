@@ -255,6 +255,24 @@ class UI {
     if (s && Array.isArray(s.held)) for (const x of s.held) if (x) out.push(x);
     return out;
   }
+  // 服务器大标题（联机时中转转发 set_title_text / set_title_subtitle）。
+  // 原版行为：主标题和副标题各自独立设置，连续设置时沿用当前时间参数重新计时。
+  setTitlePart(part, text) {
+    const now = performance.now();
+    if (part === 'sub') this.subTitle = {
+      text: text === undefined ? '' : String(text),
+      t: now
+    };else this.mainTitle = {
+      text: text === undefined ? '' : String(text),
+      t: now
+    };
+    if (this.mainTitle || this.subTitle) this.titleStart = now;
+  }
+  clearTitle() {
+    this.mainTitle = null;
+    this.subTitle = null;
+    this.titleStart = 0;
+  }
   message(text, color = '#FFFFFF') {
     this.chat.push({
       text,
@@ -924,6 +942,39 @@ class UI {
     }
     // action bar message
     if (this.actionBar && performance.now() - this.actionBar.t < 2500) Font.center(c, this.actionBar.text, W / 2, H - (p.creative ? 50 : 70), this.actionBar.color || '#FFFFFF');
+    // 服务器大标题 / 副标题（原版 Title 渲染：居中、放大、淡入淡出）。
+    // 时长来自服务器的 set_title_time（tick，20 tick = 1 秒），缺省用原版默认 10/70/20。
+    if (this.mainTitle || this.subTitle) {
+      const tt = this.titleTimes || {
+          fadeIn: 10,
+          stay: 70,
+          fadeOut: 20
+        },
+        total = (tt.fadeIn + tt.stay + tt.fadeOut) * 50,
+        el = performance.now() - (this.titleStart || performance.now());
+      if (el > total) {
+        this.mainTitle = null;
+        this.subTitle = null;
+        this.titleStart = 0;
+      } else {
+        const fadeInMs = tt.fadeIn * 50,
+          fadeOutMs = tt.fadeOut * 50;
+        let a = 1;
+        if (el < fadeInMs) a = el / Math.max(1, fadeInMs);else if (el > total - fadeOutMs) a = Math.max(0, (total - el) / Math.max(1, fadeOutMs));
+        c.globalAlpha = a;
+        c.textAlign = 'center';
+        if (this.mainTitle) {
+          c.save();
+          c.translate(W / 2, H / 2 - 20);
+          c.scale(3, 3);
+          Font.center(c, this.mainTitle.text, 0, 0, '#FFFFFF');
+          c.restore();
+        }
+        if (this.subTitle) Font.center(c, this.subTitle.text, W / 2, H / 2 + 20, '#FFFFFF');
+        c.globalAlpha = 1;
+        c.textAlign = 'left';
+      }
+    }
     // boss bars (vanilla BossHealthOverlay): the dragon's (pink), the withers' (purple), the raids' (red, in tenths), one
     // under another
     const bars = [];
@@ -1003,6 +1054,33 @@ class UI {
       open = this.screen && this.screen.isChat;
     let y = this.h - 48 - (this.touch ? this.touch.chatLift() : 0);
     const pin = this.pinned;
+    // 聊天里出现的网址（服务器常发「官网：https://xxx（点击打开）」）记录成可点区域，
+    // 在聊天栏打开时点击就能跳转。每帧重建，坐标就是刚绘制的那一行的实际位置。
+    this.chatLinks = [];
+    const linksOf = (text) => {
+      const out = [];
+      const re = /((?:https?:\/\/|www\.)[^\s（）()【】\[\]<>"'，。！？、]+)/gi;
+      let mm;
+      while ((mm = re.exec(String(text || ''))) !== null) {
+        let u = mm[1];
+        const tail = u.match(/[),.;:!?]+$/);
+        if (tail) u = u.slice(0, u.length - tail[0].length);
+        out.push({ url: /^www\./i.test(u) ? 'https://' + u : u, at: mm.index, len: u.length });
+      }
+      return out;
+    };
+    const trackLinks = (m, text) => {
+      // 聊天开着、或消息还在 10 秒内可见时都记录：玩家看到「（点击打开）」时聊天往往是关着的。
+      if (!open && performance.now() - m.t > 10000) return;
+      const ls = linksOf(text);
+      if (!ls.length) return;
+      for (const l of ls) {
+        // 粗估横坐标：等宽字体里中文 8px、ASCII 才 6px，这里按 Font 的实际宽度算前缀
+        const pre = String(text).slice(0, l.at);
+        const x = 4 + Font.width(pre);
+        this.chatLinks.push({ x, y: y - 9, w: Font.width(l.url), h: 10, url: l.url });
+      }
+    };
     // (a row: [text, colour] runs - an administrator's coloured name; null is the message's own colour)
     const row = (m, r) => {
       let x = 4;
@@ -1036,6 +1114,10 @@ class UI {
       c.fillRect(2, y - 1, 320, 10);
       c.globalAlpha = a;
       row(m, r);
+      // 同一行的多个颜色片段拼回完整文本后找网址，按实际 x 记录可点区域
+      trackLinks(m, r.map(x => x[0]).join(''));
+      // 服务器在聊天组件里给了 clickEvent（「[点击此处打开签到界面]」）：整行记成可点区域。
+      if (m.click && m.click.value) this.chatLinks.push({ x: 4, y: y - 9, w: Math.min(316, Font.width(r.map(x => x[0]).join(''))), h: 10, click: m.click });
       c.globalAlpha = 1;
       y -= 10;
     }
@@ -1462,7 +1544,52 @@ class UI {
     [this.mouse.x, this.mouse.y] = this.toGui(ev);
     this.mouse.down = true;
     this.mouse.button = ev.button;
+    // 聊天栏里的网址：点中就直接打开。聊天没打开时也认（浏览器的鼠标本来就解锁着，
+    // 玩家看到「点击打开」却点不动更迷惑），打开后仍会正常走原来的点击逻辑。
+    if (ev.button === 0 && this.chatLinks && this.chatLinks.length) {
+      for (const l of this.chatLinks) {
+        if (this.mouse.x >= l.x && this.mouse.x <= l.x + l.w && this.mouse.y >= l.y && this.mouse.y <= l.y + l.h) {
+          if (l.click) this.runClick(l.click);else this.openUrl(l.url);
+          return;
+        }
+      }
+    }
     if (this.screen && this.screen.mouseDown) this.screen.mouseDown(this, this.mouse.x, this.mouse.y, ev.button, ev.shiftKey);
+  }
+  // 打开聊天里的外部链接：PC 上开新标签页，手机/被拦截时退化成提示。
+  openUrl(url) {
+    if (!url) return;
+    this.message('打开链接 ' + url, '#55FFFF');
+    try {
+      const w = window.open(url, '_blank', 'noopener,noreferrer');
+      if (!w) location.href = url;
+    } catch (e) {
+      try { location.href = url; } catch (e2) {}
+    }
+  }
+  // 聊天组件里的 clickEvent（原版行为）：
+  //   run_command/suggest_command ⇒ 当成命令发出去；open_url ⇒ 开浏览器；其它忽略。
+  runClick(c) {
+    if (!c || !c.value) return;
+    const a = String(c.action || '').toLowerCase();
+    const v = String(c.value);
+    if (a === 'open_url') {
+      this.openUrl(v);
+      return;
+    }
+    if (a === 'run_command' || a === 'suggest_command') {
+      const cmd = v.startsWith('/') ? v.slice(1) : v;
+      const g = this.game;
+      if (g && g.net && g.net.chat) {
+        // 签到/领取一类的 UI 命令直接执行；游戏里也照原版把这行命令留在输入框
+        this.message('执行命令 /' + cmd, '#55FFFF');
+        try { g.net.chat('/' + cmd); } catch (e) {}
+      } else {
+        this.message('仅在联机中可用：/' + cmd, '#AAAAAA');
+      }
+      return;
+    }
+    if (v) this.message('该提示不可点击', '#AAAAAA');
   }
   mouseUp(ev) {
     [this.mouse.x, this.mouse.y] = this.toGui(ev);
